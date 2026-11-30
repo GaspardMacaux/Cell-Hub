@@ -51,7 +51,7 @@ ui <- dashboardPage(
         menuItem("Clustering", tabName = "clustering", icon = icon("brain")),
         menuItem("Doublet Detection", tabName = "doublet_detection",icon = icon("dna")),
         menuItem("Plot Gene expressions", tabName = "plots_genes_expressions", icon = icon("flask")),
-        menuItem("Assigning cell types identity", tabName = "assigning_cell_type_identity", icon = icon("id-card")),
+        menuItem("Assigning cell type identities", tabName = "assigning_cell_type_identity", icon = icon("id-card")),
         menuItem("Clusters comparison", tabName = "cluster_comparison", icon = icon("earth-americas")),
         menuItem("Pathway Enrichment", tabName = "enrichment_single", icon = icon("diagram-project")),
         menuItem("DEG Visualizations", tabName = "deg_visualizations", icon = icon("volcano")),
@@ -67,7 +67,7 @@ ui <- dashboardPage(
         menuItem("Metadata Management", tabName = "metadata_management_merge", icon = icon("tags")),  
         menuItem("Clustering", tabName = "clustering_merge", icon = icon("brain")),
         menuItem("Plot Gene expressions", tabName = "plots_genes_expressions_merge", icon = icon("flask")),
-        menuItem("Assigning cell types identity", tabName = "assigning_cell_type_identity_merge", icon = icon("id-card")),
+        menuItem("Assigning cell type identities", tabName = "assigning_cell_type_identity_merge", icon = icon("id-card")),
         menuItem("Clusters comparison", tabName = "cluster_comparison_merge", icon = icon("earth-americas")),
         menuItem("Pathway Enrichment", tabName = "enrichment_merge", icon = icon("diagram-project")),
         menuItem("Exclusive Biomarkers", tabName = "exclusive_biomarkers_merge", icon = icon("star")), 
@@ -90,7 +90,7 @@ ui <- dashboardPage(
         "Monocle", icon = icon("magnifying-glass"),
         menuItem("Load dataset", tabName = "load_trajectory", icon = icon("download")),
         menuItem("Trajectory construction", tabName = "trajectory_construction", icon = icon("route")),
-        menuItem("Differentialy expressed genes", tabName = "differentialy_expressed_genes_trajectory", icon = icon("route")),
+        menuItem("Differentially expressed genes", tabName = "differentialy_expressed_genes_trajectory", icon = icon("route")),
         menuItem("Gene expression visualisation", tabName = "genes_visualization_trajectory", icon = icon("route"))
         
       ),
@@ -171,7 +171,7 @@ ui <- dashboardPage(
                   tags$div(
                     style = "background: linear-gradient(135deg, #667eea 0%, #764ba2 100%); padding: 25px; border-radius: 15px;",
                     tags$h4("Preprocessing", style = "text-align: center; margin-bottom: 15px; font-weight: bold; color: white;"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "barcodes.tsv / features.tsv / matrix.mtx"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Load raw or processed data"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "If multiple datasets, perform integration steps"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
@@ -184,13 +184,13 @@ ui <- dashboardPage(
                   tags$div(
                     style = "background: linear-gradient(135deg, #43e97b 0%, #38f9d7 100%); padding: 25px; border-radius: 15px;",
                     tags$h4("Characterization", style = "text-align: center; margin-bottom: 15px; font-weight: bold; color: white;"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Assigning cell types identity"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Assigning cell type identities"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Differentially expressed genes"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Visualize gene expresions"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Visualize gene expression"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Compare genes expresions between clusters"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Compare gene expression between clusters"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Exclusive biomarker detection")
                   ),
@@ -201,9 +201,9 @@ ui <- dashboardPage(
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Load CellHub Database"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Create Cellchat object"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "Create CellChat object"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Calculate DE genes between cell types"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Infer ligand-receptor interactions"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Visualize ligands & receptors")
                   ),
@@ -216,9 +216,9 @@ ui <- dashboardPage(
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
                     tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; margin-bottom: 10px; text-align: center; font-size: 14px;", "DE genes along Pseudotime"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Visualize genes expression on UMAP"),
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Visualize gene expression on UMAP"),
                     tags$div(style = "text-align: center; font-size: 20px; margin: 8px 0; color: white;", "↓"),
-                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Visualize genes expression along pseudotime")
+                    tags$div(style = "background: rgba(255,255,255,0.25); color: white; padding: 12px; border-radius: 8px; text-align: center; font-size: 14px;", "Visualize gene expression along pseudotime")
                   ),
                   tags$div(
                     style = "position: absolute; top: 50%; left: 50%; transform: translate(-50%, -50%); font-size: 40px; color: #666; opacity: 0.3;",

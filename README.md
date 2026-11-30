@@ -21,7 +21,7 @@ Open http://localhost:3838 in your browser. Large datasets need memory: raise th
 
 Memory needed, measured on subsets of the 10x 1.3 million mouse brain cells dataset (Supplementary Data 2 of the article): about 16 GB for a sample of 10,000 cells, 32 GB for a single-sample analysis of 100,000 cells, 48 GB to integrate 100,000 cells; 200,000 cells were analysed completely in 83 min with a peak of 64 GB. DoubletFinder is the most demanding step (60 GB for 50,000 cells) and is run sample by sample.
 
-The image used in the Cell-Hub article is `gaspardmacaux/cell-hub:2.0.0`, digest `sha256:51142acfefe3bdecc0f421c67dccdbeba826c98612529533a6f187e2475bb29b`; to be sure to get exactly this image, pull it by digest: `docker pull gaspardmacaux/cell-hub@sha256:51142acfefe3bdecc0f421c67dccdbeba826c98612529533a6f187e2475bb29b`.
+The image used in the Cell-Hub article is `gaspardmacaux/cell-hub:2.0.0`, digest `sha256:509aa905f054149eb821ebe35a763e7172bb3b6eedfefa47303c103527dbf030`; to be sure to get exactly this image, pull it by digest: `docker pull gaspardmacaux/cell-hub@sha256:509aa905f054149eb821ebe35a763e7172bb3b6eedfefa47303c103527dbf030`.
 
 The image contains the application, every R package at a fixed version and CellHub Database 2.1.2. The source code of the image is in [`Code/`](Code) and its build recipe in [`docker/`](docker).
 

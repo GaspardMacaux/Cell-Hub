@@ -14,6 +14,8 @@
 #   - remotes never upgrades an installed package (R_REMOTES_UPGRADE=never).
 ###################
 FROM satijalab/seurat:5.4.0
+# Bioconductor release of the image, fixed so that remotes does not look it up online (bioc:: remotes, e.g. schard)
+ENV R_BIOC_VERSION=3.20
 
 # Date of the CRAN snapshot (YYYY-MM-DD): build date of the tested image, see `docker inspect -f '{{.Created}}'`
 ARG CRAN_SNAPSHOT=2026-09-01
@@ -296,7 +298,15 @@ RUN R -e 'BiocManager::install(c("SingleR", "celldex"), update = FALSE, ask = FA
     R -e 'refs <- c("HumanPrimaryCellAtlasData", "BlueprintEncodeData", "MonacoImmuneData", "DatabaseImmuneCellExpressionData", \
                     "NovershternHematopoieticData", "MouseRNAseqData", "ImmGenData"); \
           cache <- Sys.getenv("CELLHUB_REF_CACHE"); \
-          for (r in refs) { ref <- getExportedValue("celldex", r)(); saveRDS(ref, file.path(cache, paste0(r, ".rds"))); cat("cached", r, ncol(ref), "samples\n") }' && \
+          for (r in refs) { \
+            out <- file.path(cache, paste0(r, ".rds")); ok <- FALSE; \
+            for (attempt in 1:4) { \
+              ref <- tryCatch(getExportedValue("celldex", r)(), error = function(e) { message(r, " attempt ", attempt, " failed: ", conditionMessage(e)); NULL }); \
+              if (!is.null(ref)) { saveRDS(ref, out); cat("cached", r, ncol(ref), "samples\n"); ok <- TRUE; break }; \
+              unlink(c("/root/.cache/gypsum", "/root/.cache/R/gypsum"), recursive = TRUE); Sys.sleep(20 * attempt) \
+            }; \
+            if (!ok) stop("could not download the SingleR reference ", r, " after 4 attempts") \
+          }' && \
     rm -rf /root/.cache/R/ExperimentHub /root/.cache/R/gypsum /root/.cache/gypsum && \
     chmod -R a+rX /opt/cellhub && \
     ls -lh ${CELLHUB_REF_CACHE}

@@ -303,7 +303,7 @@ To follow a list of genes, for example 20 to 50 differentially expressed genes:
 1. Analyse PBMC v3 in the Single module up to clustering.
 2. **Trajectory → Load dataset**: choose **Single dataset** and click **Use current object**.
 3. **Trajectory construction**: click **Construct Graph**, choose the root cluster (the starting state) in **Select Root Cluster**, then click **Calculate Pseudotime**.
-4. **Differentialy expressed genes**: **Run Graph Test** finds genes that vary along the trajectory; **Run Correlation Test** finds genes correlated with pseudotime.
+4. **Differentially expressed genes**: **Run Graph Test** finds genes that vary along the trajectory; **Run Correlation Test** finds genes correlated with pseudotime.
 5. **Gene expression visualisation**: **Plot on Trajectory** shows one gene on the graph; **Generate Plot** shows several genes along pseudotime.
 6. **Save Monocle Object (.rds)** saves the result.
 
