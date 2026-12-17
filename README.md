@@ -11,8 +11,8 @@ Built with R/Shiny and distributed as a Docker image, Cell-Hub brings together S
 Cell-Hub is distributed as a Docker image. Install [Docker Desktop](https://www.docker.com/products/docker-desktop/) (Windows, macOS, Linux), then:
 
 ```
-docker pull gaspardmacaux/cell-hub:2.0.0
-docker run -p 3838:3838 gaspardmacaux/cell-hub:2.0.0
+docker pull gaspardmacaux/cell-hub:2.0.15
+docker run -p 3838:3838 gaspardmacaux/cell-hub:2.0.15
 ```
 
 Open http://localhost:3838 in your browser. Large datasets need memory: raise the memory limit of Docker Desktop (Settings → Resources) if the analysis stops.
@@ -21,11 +21,11 @@ Open http://localhost:3838 in your browser. Large datasets need memory: raise th
 
 Memory needed, measured on subsets of the 10x 1.3 million mouse brain cells dataset (Supplementary Data 2 of the article): about 16 GB for a sample of 10,000 cells, 32 GB for a single-sample analysis of 100,000 cells, 48 GB to integrate 100,000 cells; 200,000 cells were analysed completely in 83 min with a peak of 64 GB. DoubletFinder is the most demanding step (60 GB for 50,000 cells) and is run sample by sample.
 
-The image used in the Cell-Hub article is `gaspardmacaux/cell-hub:2.0.0`, digest `sha256:509aa905f054149eb821ebe35a763e7172bb3b6eedfefa47303c103527dbf030`; to be sure to get exactly this image, pull it by digest: `docker pull gaspardmacaux/cell-hub@sha256:509aa905f054149eb821ebe35a763e7172bb3b6eedfefa47303c103527dbf030`.
+The image used in the Cell-Hub article is `gaspardmacaux/cell-hub:2.0.15`, digest `sha256:0182cf41bef9248f17f8f5657fc89919e67bbb4e7ab85feabd27efa69b186081`; to be sure to get exactly this image, pull it by digest: `docker pull gaspardmacaux/cell-hub@sha256:509aa905f054149eb821ebe35a763e7172bb3b6eedfefa47303c103527dbf030`.
 
 The image contains the application, every R package at a fixed version and CellHub Database 2.1.2. The source code of the image is in [`Code/`](Code) and its build recipe in [`docker/`](docker).
 
-### Package versions in `gaspardmacaux/cell-hub:2.0.0`
+### Package versions in `gaspardmacaux/cell-hub:2.0.15`
 
 | Component | Version |
 |---|---|
@@ -50,7 +50,7 @@ Every stochastic step (PCA, neighbours, clustering, UMAP, Harmony, CellChat perm
 ### Single-dataset analysis
 - **Data import**: 10x Cell Ranger folders (ZIP), Cell Ranger HDF5 (`.h5`), AnnData (`.h5ad`), Seurat objects (`.rds`)
 - **Quality control**: filtering on genes per cell and mitochondrial percentage, with interactive threshold plots
-- **Normalization**: LogNormalize, SCTransform, CLR, RC
+- **Normalization**: LogNormalize, SCTransform, CLR
 - **Dimensionality reduction**: PCA with elbow plot, UMAP in 2D and 3D
 - **Clustering**: Louvain, Louvain with multilevel refinement, SLM, adjustable resolution
 - **Doublet detection**: DoubletFinder with automatic pK selection
@@ -126,7 +126,7 @@ In the image, the same files are installed with a `_docker` suffix (for example 
 
 The Dockerfile documents how the image was built (base image, system libraries, package versions, installation order). It also copies local package sources (`CellHub.tar.gz`, `monocle3`, `seurat-wrappers`, `seurat-disk`) that are not in this repository, so use the published image rather than rebuilding it.
 
-`tests/run_cellhub_tests.sh` runs the three suites on an image with the demonstration data (doi:10.5281/zenodo.24198709): `bash tests/run_cellhub_tests.sh gaspardmacaux/cell-hub:2.0.0 /path/to/cellhub_demo_data`. It writes an HTML report with every step, screenshot and download.
+`tests/run_cellhub_tests.sh` runs the three suites on an image with the demonstration data (doi:10.5281/zenodo.24198709): `bash tests/run_cellhub_tests.sh gaspardmacaux/cell-hub:2.0.15 /path/to/cellhub_demo_data`. It writes an HTML report with every step, screenshot and download.
 
 ---
 

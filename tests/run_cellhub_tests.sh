@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Cell-Hub end-to-end test of a Docker image: database checks + every module driven in a headless browser on the demo data.
 # Usage: bash run_cellhub_tests.sh [image] [demo_data_dir] [modules]
-#   image          default gaspardmacaux/cell-hub:2.0.0
+#   image          default gaspardmacaux/cell-hub:2.0.15
 #   demo_data_dir  default ~/Bureau/cellhub_demo/cellhub_demo_data (files of the Zenodo record)
 #   modules        default single,cellchat,trajectory,multiple,spatial
 # Output: cellhub_test_<date>/report.html (+ screenshots/, downloads/, logs)
 set -uo pipefail
-IMAGE="${1:-gaspardmacaux/cell-hub:2.0.0}"
+IMAGE="${1:-gaspardmacaux/cell-hub:2.0.15}"
 DEMO="$(realpath "${2:-$HOME/Bureau/cellhub_demo/cellhub_demo_data}")"
 MODULES="${3:-single,cellchat,trajectory,multiple,spatial}"
 # APP_DIR=/path/to/mon_app tests that app folder (files with the _docker names, databases/ included) inside the image,

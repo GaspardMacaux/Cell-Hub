@@ -1,5 +1,13 @@
 ############################## CellChat Helper Functions ##############################
 
+# Metadata column usable as a CellChat grouping: categorical (factor, character, logical) or numeric with few distinct
+# values (cluster numbers). Continuous numeric columns (scores, QC metrics) would give one group per cell.
+is_cellchat_grouping_column <- function(values, max_numeric_levels = 50) {
+  if (is.factor(values) || is.character(values) || is.logical(values)) return(TRUE)
+  if (is.numeric(values)) return(length(unique(values[!is.na(values)])) <= max_numeric_levels)
+  return(FALSE)
+}
+
 # Update every CellChat object selector present in the UI in one call
 update_cellchat_selectors <- function(session, object_names) {
   selector_ids <- c("subset_choose_cellchat", "cellchat_obj_chord", "cellchat_obj_split_chord")
@@ -28,7 +36,7 @@ validate_cellchat_object <- function(cellchat_obj, min_groups = 2, check_db = TR
     errors <- c(errors, "No expression data found in object")
   }
   return(list(valid = length(errors) == 0, errors = errors, n_groups = n_groups))
-
+  
 }
 
 # Clean CellChat factors to avoid issues with unused levels
@@ -89,8 +97,11 @@ prepare_seurat_for_cellchat <- function(seurat_obj, group_by_column, drop_labels
     }
     unique_values <- unique(group_values)
     seurat_obj@meta.data[[group_by_column]] <- factor(group_values, levels = unique_values)
+    # createCellChat expects samples as a factor (a character column triggers "meta$samples is not a factor")
     if (!"samples" %in% colnames(seurat_obj@meta.data)) {
-      seurat_obj@meta.data$samples <- "sample1"
+      seurat_obj@meta.data$samples <- factor("sample1")
+    } else if (!is.factor(seurat_obj@meta.data$samples)) {
+      seurat_obj@meta.data$samples <- factor(seurat_obj@meta.data$samples)
     }
     for (col in colnames(seurat_obj@meta.data)) {
       if (is.factor(seurat_obj@meta.data[[col]])) {
@@ -138,6 +149,12 @@ run_cellchat_pipeline <- function(cellchat_obj, object_name = "object",
     cellchat_obj <- computeCommunProb(cellchat_obj, seed.use = 42)
     current_step <- "filterCommunication"
     log_function(sprintf("[%s] Filtering communications (min.cells = %d)...", object_name, min_cells))
+    # Groups below min_cells lose every interaction in filterCommunication: recorded so that the interface says so and stops offering them
+    group_sizes <- table(cellchat_obj@idents)
+    # filterCommunication(min.cells = 10) removes groups with 10 cells or fewer (<=): a group of exactly 10 cells lost every interaction silently
+    small_groups <- names(group_sizes)[group_sizes <= min_cells]
+    cellchat_obj@options$cellhub_small_groups <- small_groups
+    if (length(small_groups) > 0) log_function(sprintf("[%s] Groups with %d cells or fewer, excluded from the communication: %s", object_name, min_cells, paste(small_groups, collapse = ", ")))
     cellchat_obj <- filterCommunication(cellchat_obj, min.cells = min_cells)
     current_step <- "computeCommunProbPathway"
     log_function(sprintf("[%s] Computing pathway communication...", object_name))
@@ -150,7 +167,7 @@ run_cellchat_pipeline <- function(cellchat_obj, object_name = "object",
     n_group_pairs <- if (!is.null(cellchat_obj@net$count)) sum(cellchat_obj@net$count > 0) else 0L
     log_function(sprintf("[%s] ✓ Analysis completed! %d significant interactions between %d sender-receiver pairs",
                          object_name, n_interactions, n_group_pairs))
-    list(success = TRUE, object = cellchat_obj, message = "Analysis completed successfully", n_interactions = n_interactions)
+    list(success = TRUE, object = cellchat_obj, message = "Analysis completed successfully", n_interactions = n_interactions, small_groups = small_groups)
   }, error = function(e) {
     error_msg <- sprintf("[%s] ERROR at %s: %s", object_name, current_step, conditionMessage(e)[1])
     log_function(error_msg)
@@ -160,6 +177,12 @@ run_cellchat_pipeline <- function(cellchat_obj, object_name = "object",
 }
 
 
+
+# Groups that can take part in the communication: every group except those excluded by filterCommunication for having too few
+# cells (recorded by run_cellchat_pipeline; objects from older releases have no record and keep every group)
+communicating_groups <- function(cellchat_obj) {
+  return(setdiff(levels(cellchat_obj@idents), cellchat_obj@options$cellhub_small_groups))
+}
 
 ############################## Plot Generation Helpers ##############################
 
@@ -459,11 +482,21 @@ create_cellchat_object_multicol <- function(seurat_obj,
                                             selected_groups = NULL,
                                             condition_column = NULL,
                                             selected_conditions = NULL,
-                                            log_function = message) {
+                                            log_function = message,
+                                            max_groups = 100) {
   if (length(grouping_columns) == 0) return(list(success = FALSE, message = "No grouping columns specified"))
   for (col in grouping_columns) {
     if (!col %in% colnames(seurat_obj@meta.data)) return(list(success = FALSE, message = paste("Column not found:", col)))
   }
+  # Group order of the whole object (before any condition or group filter), so that a cell type gets the same default colour in
+  # the objects of two conditions and on the UMAP (the order of first appearance in the kept cells gave other colours)
+  reference_levels <- tryCatch({
+    if (length(grouping_columns) == 1) {
+      lv <- cluster_levels(seurat_obj@meta.data[[grouping_columns[1]]])
+      md <- data.frame(lv, stringsAsFactors = FALSE); colnames(md) <- grouping_columns[1]
+      unique(stats::na.omit(build_cellchat_group_labels(md, grouping_columns)))
+    } else sort(unique(stats::na.omit(build_cellchat_group_labels(seurat_obj@meta.data, grouping_columns))))
+  }, error = function(e) NULL)
   # Filter by additional condition if specified
   if (!is.null(condition_column) && !is.null(selected_conditions) && length(selected_conditions) > 0) {
     log_function(sprintf("Filtering by %s: %s", condition_column, paste(selected_conditions, collapse = ", ")))
@@ -490,12 +523,18 @@ create_cellchat_object_multicol <- function(seurat_obj,
   }
   # JoinLayers, removal of unlabeled cells (NA included) and droplevels
   seurat_obj <- prepare_seurat_for_cellchat(seurat_obj, group_by)
+  if (!is.null(reference_levels)) {
+    present <- unique(as.character(seurat_obj@meta.data[[group_by]]))
+    seurat_obj@meta.data[[group_by]] <- factor(as.character(seurat_obj@meta.data[[group_by]]), levels = c(intersect(reference_levels, present), setdiff(present, reference_levels)))
+  }
   if (isTRUE(seurat_obj@misc$cellchat_removed_cells > 0)) {
     log_function(sprintf("%d cells without a complete group label removed", seurat_obj@misc$cellchat_removed_cells))
   }
   if (ncol(seurat_obj) < 50) return(list(success = FALSE, message = paste("Too few cells:", ncol(seurat_obj), "cells remaining")))
   n_groups <- length(unique(seurat_obj@meta.data[[group_by]]))
   if (n_groups < 2) return(list(success = FALSE, message = paste("Need at least 2 groups, found:", n_groups)))
+  # Run time grows with the square of the number of groups: a continuous column (one group per cell) never finishes
+  if (n_groups > max_groups) return(list(success = FALSE, message = sprintf("%d groups (limit %d): choose a column of cell types or clusters, or keep fewer groups", n_groups, max_groups)))
   log_function(sprintf("Creating CellChat object: %d cells, %d groups", ncol(seurat_obj), n_groups))
   data_input <- LayerData(seurat_obj, assay = "RNA", layer = "data")
   meta_data <- seurat_obj@meta.data
@@ -503,17 +542,30 @@ create_cellchat_object_multicol <- function(seurat_obj,
   cellchat_obj <- clean_cellchat_factors(cellchat_obj)
   # Propagate Seurat cluster colors into CellChat @options for downstream plots
   cellchat_obj <- store_colors_in_cellchat(cellchat_obj, seurat_obj, group_by = group_by,
-                                           primary_col = if (length(grouping_columns) > 1) grouping_columns[1] else NULL)
+                                           primary_col = if (length(grouping_columns) > 1) grouping_columns[1] else NULL,
+                                           reference_levels = reference_levels)
   log_function("CellChat object created successfully")
   return(list(success = TRUE, object = cellchat_obj))
 }
 
+
+## Group: Gaps between chord sectors scaled down together when they would leave no room for the sectors.
+## Group: circlize stops with "gap.degree is too large" once the gaps reach 360 degrees (many cell types x genes):
+## Group: above max_total degrees every gap is multiplied by the same factor, so the inner/outer ratio is kept.
+scale_chord_gaps <- function(gaps, max_total = 180) {
+  gaps <- as.numeric(gaps)
+  total <- sum(gaps)
+  if (total <= max_total) return(list(gaps = gaps, scale = 1))
+  scale <- max_total / total
+  return(list(gaps = gaps * scale, scale = scale))
+}
 
 ## Group: Generate split chord plots: one plot per group in split_by,
 ## Group: using selected LR pairs. Sectors are shared across all panels so absent
 ## Group: interactions appear as gray ghosts, enabling direct visual comparison.
 ## Group: Colors are resolved from: (1) custom_colors arg, (2) @options$cluster_colors
 ## Group: stored at CellChat creation time, (3) deterministic brewer/Polychrome fallback.
+## Group: A panel that cannot be drawn stops the whole call with the circlize message (no error text drawn into the image).
 generate_split_chord_plots <- function(
     cellchat_obj,
     sources          = NULL,
@@ -643,7 +695,13 @@ generate_split_chord_plots <- function(
   tgt_lens <- as.integer(table(factor(rec_tab$ct, levels = tgt_cts)))
   gap_lig  <- as.numeric(unlist(lapply(src_lens, function(l) c(rep(gap_inner, max(l - 1, 0)), gap_outer))))
   gap_rec  <- as.numeric(unlist(lapply(tgt_lens, function(l) c(rep(gap_inner, max(l - 1, 0)), gap_outer))))
-  gaps     <- as.numeric(c(gap_lig, gap_rec))
+  # With many sectors the requested gaps can exceed the circle: they are scaled down to half of it
+  scaled   <- scale_chord_gaps(c(gap_lig, gap_rec), max_total = 180)
+  gaps     <- scaled$gaps
+  if (scaled$scale < 1) {
+    message(sprintf("--- %d sectors: gaps scaled by %.2f (inner %.2f, outer %.2f degrees)",
+                    length(all_sectors), scaled$scale, gap_inner * scaled$scale, gap_outer * scaled$scale))
+  }
   n  <- length(split_groups)
   sg <- split_groups
   ld <- label_distance
@@ -701,13 +759,18 @@ generate_split_chord_plots <- function(
            title = "Cell Type", cex = 0.75, bty = "n", border = NA)
     circlize::circos.clear()
   }
-  # --- Render one PNG per group then stitch side-by-side ---
+  # Interaction keys of one group, in the same format as union_comms$lr_key
+  group_keys <- function(grp_comms) {
+    if (!is.null(grp_comms) && nrow(grp_comms) > 0) {
+      paste0(grp_comms$source, "|", grp_comms$ligand, "->", grp_comms$receptor, "|", grp_comms$target)
+    } else character(0)
+  }
+  # --- Render one PNG per group then stitch side-by-side; a failed panel is reported, never drawn as error text ---
+  panel_errors <- character(0)
   tmp_files <- vapply(seq_len(n), function(i) {
     grp       <- sg[i]
     grp_comms <- comms_list[[grp]]
-    grp_keys  <- if (!is.null(grp_comms) && nrow(grp_comms) > 0) {
-      paste0(grp_comms$source, "|", grp_comms$ligand, "->", grp_comms$receptor, "|", grp_comms$target)
-    } else character(0)
+    grp_keys  <- group_keys(grp_comms)
     n_present <- length(grp_keys)
     n_absent  <- sum(!union_comms$lr_key %in% grp_keys)
     message(sprintf("--- [%d/%d] %s | present: %d | absent (ghost): %d", i, n, grp, n_present, n_absent))
@@ -721,9 +784,7 @@ generate_split_chord_plots <- function(
       error = function(e) {
         message("  ERROR rendering ", grp, ": ", conditionMessage(e)[1])
         circlize::circos.clear()
-        par(mar = c(2, 2, 4, 2)); plot.new()
-        title(main = grp, cex.main = 1.4, font.main = 2)
-        text(0.5, 0.5, paste0("Error:\n", conditionMessage(e)[1]), col = "red", cex = 0.9)
+        panel_errors[[grp]] <<- conditionMessage(e)[1]
       }
     )
     # Close this exact PNG device (never another open device)
@@ -731,6 +792,11 @@ generate_split_chord_plots <- function(
     message(sprintf("  PNG: %d bytes", file.size(tmp)))
     tmp
   }, character(1))
+  if (length(panel_errors) > 0) {
+    unlink(tmp_files)
+    stop(sprintf("Split chord plot failed for %d of %d panels (%s): %s", length(panel_errors), n,
+                 paste(names(panel_errors), collapse = ", "), unique(panel_errors)[1]))
+  }
   imgs        <- lapply(tmp_files, magick::image_read)
   combined    <- magick::image_append(do.call(c, imgs), stack = FALSE)
   output_path <- tempfile(fileext = ".png")
@@ -743,23 +809,21 @@ generate_split_chord_plots <- function(
     plot.new(); plot.window(xlim = c(0, 1), ylim = c(0, 1))
     rasterImage(img, 0, 0, 1, 1)
   }
+  # Export redraws every panel on the open device; an error stops the export instead of writing error text into the file
   export_function <- function(n_plots) {
     par(mfrow = c(1, n_plots), mar = c(0, 0, 2, 0))
     for (i in seq_len(n)) {
-      grp       <- sg[i]
-      grp_comms <- comms_list[[grp]]
-      grp_keys  <- if (!is.null(grp_comms) && nrow(grp_comms) > 0) {
-        paste0(grp_comms$source, "|", grp_comms$ligand, "->", grp_comms$receptor, "|", grp_comms$target)
-      } else character(0)
-      tryCatch(render_one_plot(grp, grp_comms, grp_keys),
-               error = function(e) { plot.new(); text(0.5, 0.5, paste0(grp, "\nError: ", e$message), col = "red") })
+      grp <- sg[i]
+      tryCatch(render_one_plot(grp, comms_list[[grp]], group_keys(comms_list[[grp]])),
+               error = function(e) {
+                 circlize::circos.clear()
+                 stop(sprintf("Split chord export failed for %s: %s", grp, conditionMessage(e)[1]), call. = FALSE)
+               })
     }
   }
   return(list(plot_function = plot_function, export_function = export_function, output_path = output_path,
               n_plots = n, selected_lr_keys = selected_lr_keys, png_size = plot_size))
 }
-
-
 ## Group: Store cluster colors from a Seurat object into a CellChat object's @options slot.
 ## Group: Handles combined group names (e.g., "B_cells_WT") by falling back to the primary
 ## Group: group color when an exact match is not found.
@@ -770,7 +834,7 @@ generate_split_chord_plots <- function(
 ## Group:   primary_col  : original grouping column before combination (for fallback matching)
 ## Group: Returns: CellChat object with colors stored in @options$cluster_colors
 store_colors_in_cellchat <- function(cellchat_obj, seurat_obj,
-                                     group_by, primary_col = NULL) {
+                                     group_by, primary_col = NULL, reference_levels = NULL) {
   group_levels <- levels(cellchat_obj@idents)
   if (is.null(group_levels) || length(group_levels) == 0) return(cellchat_obj)
   n <- length(group_levels)
@@ -794,7 +858,9 @@ store_colors_in_cellchat <- function(cellchat_obj, seurat_obj,
     # No Cell-Hub colors stored — reconstruct Seurat's default hue_pal palette,
     # which matches what Seurat renders on the UMAP when colors were never customized.
     message("[store_colors_in_cellchat] No @misc$cluster_colors — reconstructing Seurat default palette")
-    seurat_default <- setNames(scales::hue_pal()(n), group_levels)
+    # Palette over every group of the whole object (reference_levels), as DimPlot colours them
+    all_levels <- if (!is.null(reference_levels) && all(group_levels %in% reference_levels)) reference_levels else group_levels
+    seurat_default <- setNames(scales::hue_pal()(length(all_levels)), all_levels)
     default_match  <- group_levels %in% names(seurat_default)
     resolved[default_match] <- seurat_default[group_levels[default_match]]
   }

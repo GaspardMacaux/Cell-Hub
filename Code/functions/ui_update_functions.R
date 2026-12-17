@@ -1,5 +1,23 @@
 # ui_update_functions.R
 
+# Assays holding normalized values: a data layer that is not a copy of the counts. Peaks (multiome) and antibody counts
+# (CITE-seq) were offered with their raw counts shown as "Expression Level"; RNA without data (after SCTransform) failed
+normalized_assays <- function(seurat_object) {
+  ok <- vapply(names(seurat_object@assays), function(a) tryCatch({
+    lay <- SeuratObject::Layers(seurat_object[[a]])
+    if (!any(grepl("^data", lay))) return(FALSE)
+    cnt <- grep("^counts", lay, value = TRUE)
+    if (length(cnt) == 0) return(TRUE)
+    d <- SeuratObject::LayerData(seurat_object[[a]], layer = grep("^data", lay, value = TRUE)[1])
+    k <- SeuratObject::LayerData(seurat_object[[a]], layer = cnt[1])
+    dx <- if (inherits(d, "dgCMatrix")) head(d@x, 2000) else head(as.vector(d), 2000)
+    kx <- if (inherits(k, "dgCMatrix")) head(k@x, 2000) else head(as.vector(k), 2000)
+    !(length(dx) == length(kx) && isTRUE(all.equal(dx, kx)))
+  }, error = function(e) FALSE), logical(1))
+  out <- names(seurat_object@assays)[ok]
+  if (length(out) == 0) DefaultAssay(seurat_object) else out
+}
+
 updateAssayChoices <- function(session, seurat_object, assay_input_id = "viz_assay") {
   # Update assay choices based on available assays in Seurat object
   # Args:
@@ -13,7 +31,7 @@ updateAssayChoices <- function(session, seurat_object, assay_input_id = "viz_ass
   
   tryCatch({
     # Get available assays
-    available_assays <- names(seurat_object@assays)
+    available_assays <- normalized_assays(seurat_object)
     
     # Debug message
     message(paste("Available assays:", paste(available_assays, collapse = ", ")))
@@ -196,11 +214,23 @@ updateClusterTextInputs <- function(session, seurat_object, text_input_ids) {
 #   session    : Shiny session
 #   seurat_obj : loaded Seurat object
 #   module     : "single" or "merge"
+grouping_columns <- function(meta, max_numeric_values = 50, max_groups = 200) {
+  # Metadata columns usable as groups (colour by, cluster comparisons): factors and text with at most max_groups values, numbers
+  # with at most max_numeric_values distinct values. Continuous columns (nCount_RNA, percent.mt) became one group per cell value
+  keep <- vapply(meta, function(x) {
+    n <- length(unique(x[!is.na(x)]))
+    if (n == 0) return(FALSE)
+    if (is.numeric(x)) n <= max_numeric_values else n <= max_groups
+  }, logical(1))
+  colnames(meta)[keep]
+}
+
 update_umap_selectors <- function(session, seurat_obj, module = c("single", "merge"),
                                   selected_col = NULL) {
   module <- match.arg(module)
   if (is.null(seurat_obj)) return(invisible(NULL))
-  meta_cols     <- colnames(seurat_obj@meta.data)
+  # Only grouping columns are offered: a continuous column drew about 2,000 overlapping numbers instead of colours
+  meta_cols     <- grouping_columns(seurat_obj@meta.data)
   priority_cols <- c("ClusterIdents", "seurat_clusters", "cell_type", "celltype",
                      "leiden", "louvain", "annotated_clusters", "clusters")
   default_col   <- if (!is.null(selected_col) && selected_col %in% meta_cols) {

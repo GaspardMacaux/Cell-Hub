@@ -26,6 +26,9 @@ get_mt_pattern_spatial <- function(species = "mouse") {
 prepare_visium_directory <- function(zip_path, out_dir, bin_size_um = 8, log_function = message) {
   raw_dir <- file.path(out_dir, "raw"); staged_dir <- file.path(out_dir, "staged"); spatial_dir <- file.path(staged_dir, "spatial")
   dir.create(raw_dir, recursive = TRUE, showWarnings = FALSE); dir.create(spatial_dir, recursive = TRUE, showWarnings = FALSE)
+  # A file that is not a ZIP extracted nothing and was reported as "ZIP archive is empty": its signature is checked first
+  sig <- readBin(zip_path, "raw", 4)
+  if (length(sig) < 4 || !identical(sig[1:2], as.raw(c(0x50, 0x4b)))) stop("This file is not a ZIP archive: upload the ZIP of the Space Ranger outputs (or an .rds in 'Load a saved object')")
   # The system unzip handles zip64 members >= 4 GB that R's internal unzip can truncate (large Visium HD matrices)
   unzip_bin <- Sys.which("unzip")
   if (nzchar(unzip_bin)) utils::unzip(zip_path, exdir = raw_dir, unzip = unzip_bin) else utils::unzip(zip_path, exdir = raw_dir)
@@ -42,6 +45,12 @@ prepare_visium_directory <- function(zip_path, out_dir, bin_size_um = 8, log_fun
     if (length(chosen) == 0) stop(sprintf("Visium HD bin %s not found in the ZIP. Available: %s", bin_label, paste(basename(hd_dirs), collapse = ", ")))
     log_function(paste("Visium HD binned output detected - using", bin_label))
     all_files <- all_files[startsWith(all_files, paste0(chosen[1], "/"))]
+  }
+  # One slide per ZIP: a ZIP with several slides (one folder each) loaded the first one only, with nothing said
+  sf_files <- grep("scalefactors.*\\.json$", all_files, value = TRUE, ignore.case = TRUE)
+  if (length(sf_files) > 1) {
+    stop(sprintf("This ZIP holds %d slides (%s): it must hold one slide. Load each slide from its own ZIP.",
+                 length(sf_files), paste(head(dirname(dirname(sf_files)), 5), collapse = ", ")), call. = FALSE)
   }
   # First file matching the patterns, tried in order of preference
   pick <- function(patterns) {
@@ -65,7 +74,8 @@ prepare_visium_directory <- function(zip_path, out_dir, bin_size_um = 8, log_fun
   if (is.null(parquet_src) && is.null(csv_src)) stop("No tissue_positions file (.parquet or .csv) found in the ZIP")
   if (is.null(hires_src) && is.null(lowres_src)) stop("No tissue image found (tissue_lowres_image.png or tissue_hires_image.png)")
   # Read the scale factors before staging: Visium HD files carry bin_size_um, standard Visium spots are 55 um in diameter
-  scalefactors <- tryCatch(jsonlite::fromJSON(json_src), error = function(e) list())
+  # An invalid file gave the raw parser message ("lexical error: invalid string in json text")
+  scalefactors <- tryCatch(jsonlite::fromJSON(json_src), error = function(e) stop("scalefactors_json.json is not valid JSON: the file is damaged or was edited", call. = FALSE))
   is_hd <- !is.null(scalefactors$bin_size_um)
   spot_size_um <- if (is_hd) as.numeric(scalefactors$bin_size_um) else 55
   # A ZIP without square_XXXum folders holds a single Visium HD bin: refuse a different selection before the long
@@ -141,6 +151,9 @@ collect_tissue_images <- function(spatial_dir) {
 # Adds in_tissue (all retained spots are in tissue) and percent.mt metadata.
 load_visium_object <- function(staged, species = "mouse", assay = "Spatial", slice = "slice1", log_function = message) {
   load_errors <- character(0)
+  # A damaged matrix gave the HDF5 library trace with its source paths
+  h5_ok <- tryCatch({ h5 <- hdf5r::H5File$new(staged$h5_path, mode = "r"); h5$close_all(); TRUE }, error = function(e) FALSE)
+  if (!h5_ok) stop("The expression matrix (.h5) cannot be read: the file is damaged or incomplete (re-create the ZIP from the Space Ranger outputs)", call. = FALSE)
   sp_img <- read_visium_image(staged$spatial_dir, assay = assay, slice = slice, log_function = log_function)
   # Approach 1: standard Seurat loader with the image read above
   spatial_data <- tryCatch({
@@ -151,13 +164,26 @@ load_visium_object <- function(staged, species = "mouse", assay = "Spatial", sli
     log_function(paste("Standard loading failed:", conditionMessage(e)))
     NULL
   })
+  # Gene + protein slides (Space Ranger "Gene Expression" + "Antibody Capture"): Load10X_Spatial stacked the antibodies with the
+  # genes in one assay (layers counts.Gene Expression / counts.Antibody Capture), the UMI totals included the proteins and the PCA
+  # found no variable feature. The manual path keeps the gene expression only
+  n_modalities <- tryCatch({ h5 <- hdf5r::H5File$new(staged$h5_path, mode = "r"); on.exit(try(h5$close_all(), silent = TRUE), add = TRUE)
+                             ft <- if (h5$exists("matrix/features/feature_type")) h5[["matrix/features/feature_type"]]$read() else character(0)
+                             length(unique(ft)) }, error = function(e) 1L)
+  if (!is.null(spatial_data) && n_modalities > 1) {
+    log_function("Several feature types in the matrix (e.g. Gene Expression + Antibody Capture): only the gene expression is loaded", "warning")
+    spatial_data <- NULL
+  }
   # Approach 2: manual H5 loading, then attach the image on the shared barcodes
   if (is.null(spatial_data)) {
     spatial_data <- tryCatch({
       log_function("Attempting manual H5 loading...")
       h5_data <- Read10X_h5(staged$h5_path)
       # Multi-modal H5 files return a list - keep the gene expression matrix
-      if (is.list(h5_data)) h5_data <- h5_data[["Gene Expression"]] %||% h5_data[[1]]
+      if (is.list(h5_data)) {
+        log_function(sprintf("Feature types in the matrix: %s - only Gene Expression is kept", paste(names(h5_data), collapse = ", ")), "warning")
+        h5_data <- h5_data[["Gene Expression"]] %||% h5_data[[1]]
+      }
       obj <- CreateSeuratObject(counts = h5_data, assay = assay, project = "SpatialData")
       img_bc <- Cells(sp_img)
       common <- intersect(img_bc, colnames(obj))
@@ -186,15 +212,31 @@ load_visium_object <- function(staged, species = "mouse", assay = "Spatial", sli
   }
   if (is.null(spatial_data)) stop("All loading methods failed: ", paste(load_errors, collapse = " | "))
   if (ncol(spatial_data) == 0) stop("No spots found in the loaded data")
+  # Every spot must have a position: a tissue_positions file that misses barcodes left spots without coordinates
+  img_cells <- unique(unlist(lapply(spatial_data@images, Cells)))
+  n_missing <- sum(!colnames(spatial_data) %in% img_cells)
+  if (n_missing > 0) stop(sprintf("tissue_positions has no row for %s of the %s spots of the expression matrix: the file is incomplete or belongs to another sample",
+                                  format(n_missing, big.mark = ","), format(ncol(spatial_data), big.mark = ",")))
   # Image was read with filter.matrix = TRUE, so every retained spot is in tissue (required by the QC tissue filter)
   spatial_data$in_tissue <- 1L
   spatial_data[["percent.mt"]] <- PercentageFeatureSet(spatial_data, pattern = get_mt_pattern_spatial(species))
+  # 0 means the species does not match the data: the server warns (percent.mt is 0 everywhere, the MT filter does nothing)
+  spatial_data@misc$n_mt_genes <- sum(grepl(get_mt_pattern_spatial(species), rownames(spatial_data)))
   # Store both Space Ranger images (compressed) for switching; the decoded one is the image read above (lowres when present)
   spatial_data@misc$tissue_images <- collect_tissue_images(staged$spatial_dir)
   spatial_data@misc$active_tissue_image <- if (file.exists(file.path(staged$spatial_dir, "tissue_lowres_image.png"))) "lowres" else "hires"
   log_function(paste("Stored tissue images:", paste(names(spatial_data@misc$tissue_images), collapse = ", "), "| displayed:", spatial_data@misc$active_tissue_image))
   log_function(paste("Spatial data loaded:", ncol(spatial_data), "spots,", nrow(spatial_data), "genes"))
   return(spatial_data)
+}
+
+# Assays that hold normalized expression (a "data" layer), offered by the expression, co-localization and spatially variable
+# gene menus: after SCTransform the Spatial assay keeps raw counts only and gave "subscript out of bounds" or
+# 'layer "data" is not found'. Before any normalization only the default assay is returned.
+normalized_assay_names <- function(obj) {
+  has_data <- vapply(names(obj@assays), function(a) tryCatch("data" %in% SeuratObject::Layers(obj[[a]]), error = function(e) FALSE), logical(1))
+  if (!any(has_data)) return(DefaultAssay(obj))
+  return(names(obj@assays)[has_data])
 }
 
 ############################## Data loading (saved RDS object) ##############################
@@ -205,7 +247,7 @@ load_visium_object <- function(staged, species = "mouse", assay = "Spatial", sli
 # Returns: Seurat object ready for spatial analysis.
 loadSpatialSeuratObject <- function(rds_path, species = "mouse", log_function = message) {
   log_function("Loading spatial Seurat object from RDS...")
-  loaded_data <- readRDS(rds_path)
+  loaded_data <- read_rds_upload(rds_path)
   # Handle combined Seurat + CellChat list files
   if (is.list(loaded_data) && !is.null(loaded_data$seurat)) {
     log_function("Detected combined Seurat + CellChat file, extracting Seurat object")
@@ -239,10 +281,26 @@ loadSpatialSeuratObject <- function(rds_path, species = "mouse", log_function = 
       }, error = function(e) log_function(paste("JoinLayers failed for", assay_name, ":", conditionMessage(e)[1])))
     }
   }
-  DefaultAssay(loaded_obj) <- if ("Spatial" %in% names(loaded_obj@assays)) "Spatial" else names(loaded_obj@assays)[1]
+  # SCTransform leaves the Spatial assay without a data layer: FindMarkers, gene plots and Moran's I on Spatial then failed with
+  # "subscript out of bounds" (or used raw counts when data was a copy of counts); Spatial is log-normalized here
+  if ("Spatial" %in% names(loaded_obj@assays)) {
+    sp_assay <- loaded_obj[["Spatial"]]
+    has_data <- "data" %in% SeuratObject::Layers(sp_assay) &&
+      !identical(SeuratObject::LayerData(sp_assay, layer = "counts"), SeuratObject::LayerData(sp_assay, layer = "data"))
+    if (!has_data) {
+      log_function("Spatial assay without normalized values: log-normalizing it (LogNormalize, scale factor 10,000)")
+      loaded_obj <- NormalizeData(loaded_obj, assay = "Spatial", normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
+    }
+    rm(sp_assay)
+  }
+  # An object normalized with SCTransform keeps SCT active, whatever the active assay was when it was saved: its PCA, graphs and
+  # clusters were built on SCT (markers ran on the Spatial assay after a reload); otherwise Spatial, or the first assay
+  DefaultAssay(loaded_obj) <- if ("SCT" %in% names(loaded_obj@assays)) "SCT" else if ("Spatial" %in% names(loaded_obj@assays)) "Spatial" else names(loaded_obj@assays)[1]
   if (!"percent.mt" %in% colnames(loaded_obj@meta.data)) {
     log_function("Adding mitochondrial percentage...")
-    loaded_obj[["percent.mt"]] <- PercentageFeatureSet(loaded_obj, pattern = get_mt_pattern_spatial(species))
+    mt_assay <- if ("Spatial" %in% names(loaded_obj@assays)) "Spatial" else DefaultAssay(loaded_obj)
+    loaded_obj[["percent.mt"]] <- PercentageFeatureSet(loaded_obj, pattern = get_mt_pattern_spatial(species), assay = mt_assay)
+    loaded_obj@misc$n_mt_genes <- sum(grepl(get_mt_pattern_spatial(species), rownames(loaded_obj)))
   }
   log_function(paste("Loaded:", ncol(loaded_obj), "spots,", nrow(loaded_obj), "genes"))
   log_function(paste("Assays:", paste(names(loaded_obj@assays), collapse = ", ")))
@@ -469,17 +527,25 @@ replace_spatial_image <- function(obj, img_path, max_side = 2000, log_function =
   if (length(obj@images) == 0) stop("No spatial image slot to replace")
   slice <- names(obj@images)[1]
   tmp_png <- tempfile(fileext = ".png"); on.exit(unlink(tmp_png), add = TRUE)
-  if (ensure_vips()) {
-    # VIPS streams the file, so whole-slide TIFFs are downsampled without being loaded in memory
-    full_dims <- vips_tiff_size(img_path)
-    out <- system2("vips", c("thumbnail", shQuote(img_path), shQuote(tmp_png), max_side, "--height", max_side, "--size", "down"), stdout = TRUE, stderr = TRUE)
-    if (!file.exists(tmp_png)) stop("VIPS thumbnail failed: ", paste(out, collapse = " "))
-    img <- magick::image_read(tmp_png)
-  } else {
-    img <- magick::image_read(img_path)
-    info0 <- magick::image_info(img); full_dims <- c(as.numeric(info0$width[1]), as.numeric(info0$height[1]))
-    if (max(full_dims) > max_side) img <- magick::image_resize(img, sprintf("%dx%d", max_side, max_side))
-  }
+  # A file that is not an image gave the raw ImageMagick / VIPS error with the server temp path: replaced by a clear message
+  read_result <- tryCatch({
+    if (ensure_vips()) {
+      # VIPS streams the file, so whole-slide TIFFs are downsampled without being loaded in memory
+      full_dims <- vips_tiff_size(img_path)
+      out <- system2("vips", c("thumbnail", shQuote(img_path), shQuote(tmp_png), max_side, "--height", max_side, "--size", "down"), stdout = TRUE, stderr = TRUE)
+      if (!file.exists(tmp_png)) stop("VIPS thumbnail failed: ", paste(out, collapse = " "))
+      img <- magick::image_read(tmp_png)
+    } else {
+      img <- magick::image_read(img_path)
+      info0 <- magick::image_info(img); full_dims <- c(as.numeric(info0$width[1]), as.numeric(info0$height[1]))
+      if (max(full_dims) > max_side) img <- magick::image_resize(img, sprintf("%dx%d", max_side, max_side))
+    }
+    list(img = img, full_dims = full_dims)
+  }, error = function(e) {
+    log_function(paste("Image read error:", conditionMessage(e)[1]))
+    stop("The file is not a valid PNG, JPEG or TIFF image", call. = FALSE)
+  })
+  img <- read_result$img; full_dims <- read_result$full_dims
   if (any(!is.finite(full_dims))) stop("Could not read image dimensions")
   coords <- get_spot_coordinates_spatial(obj, slice)
   # Spots are stored in full-resolution pixels: they must fall inside the uploaded frame
@@ -520,7 +586,10 @@ detect_tissue_sections <- function(sp_obj, max_gap_pitch = 2, min_spots = 50) {
   pitch <- stats::median(RANN::nn2(xy, xy, k = 2)$nn.dists[, 2])
   # Upper bound on grid points inside the search disc, so radius searches are not truncated
   k <- min(n, ceiling(4 * (max_gap_pitch + 1)^2) + 1)
-  nn <- RANN::nn2(xy, xy, k = k, searchtype = "radius", radius = max_gap_pitch * pitch * (1 + 1e-6))
+  # 10 % tolerance: centre-to-centre distances on the image scatter a few % around the median pitch, so with a gap of 1 an exact
+  # radius linked only 13 % of adjacent spots. On the hexagonal grid the next rings sit at 1.73 and 2.65 pitches, so 1.1 and 2.2
+  # pitches add no further ring
+  nn <- RANN::nn2(xy, xy, k = k, searchtype = "radius", radius = max_gap_pitch * pitch * 1.1)
   keep <- as.vector(nn$nn.idx) > 0
   adjacency <- Matrix::sparseMatrix(i = rep(seq_len(n), k)[keep], j = as.vector(nn$nn.idx)[keep], x = 1, dims = c(n, n))
   graph <- igraph::graph_from_adjacency_matrix(adjacency, mode = "max", diag = FALSE)
@@ -546,11 +615,20 @@ detect_tissue_sections <- function(sp_obj, max_gap_pitch = 2, min_spots = 50) {
 # section holds the names given by the user (initially the same); sample is reset to the section name and condition to NA
 # until the user assigns them. Spots absent from the coordinates get NA.
 add_tissue_sections_to_object <- function(sp_obj, sections) {
+  # sample, condition and section columns of a loaded object (not written by a previous detection) were overwritten without a
+  # word: they are kept as <name>_original
+  md <- sp_obj@meta.data; kept <- character(0)
+  if (is.null(sp_obj@misc$tissue_sections)) {
+    for (col in intersect(c("sample", "condition", "section"), colnames(md))) {
+      if (any(!is.na(md[[col]]))) { sp_obj@meta.data[[paste0(col, "_original")]] <- md[[col]]; kept <- c(kept, col) }
+    }
+  }
   sp_obj$section_detected <- factor(as.character(sections$section)[match(colnames(sp_obj), names(sections$section))], levels = levels(sections$section))
   sp_obj$section <- sp_obj$section_detected
   sp_obj$sample <- as.character(sp_obj$section)
   sp_obj$condition <- NA_character_
   sp_obj@misc$tissue_sections <- c(sections$params, list(summary = sections$summary, pitch_px = sections$pitch_px))
+  sp_obj@misc$tissue_sections_kept_columns <- kept
   return(sp_obj)
 }
 
@@ -578,7 +656,8 @@ assign_tissue_sections <- function(sp_obj, assignment) {
 summarize_tissue_sections <- function(sp_obj) {
   if (!"section" %in% colnames(sp_obj@meta.data)) return(NULL)
   md <- sp_obj@meta.data
-  out <- do.call(rbind, lapply(levels(droplevels(md$section)), function(s) {
+  # A text section column of a loaded object (not a factor made by the app) gave a raw droplevels error
+  out <- do.call(rbind, lapply(levels(droplevels(as.factor(md$section))), function(s) {
     rows <- md$section == s & !is.na(md$section)
     data.frame(section = s, n_spots = sum(rows), sample = paste(unique(stats::na.omit(md$sample[rows])), collapse = ", "),
                condition = paste(unique(stats::na.omit(md$condition[rows])), collapse = ", "),
@@ -732,15 +811,27 @@ crop_tissue_image <- function(tissue, view, display_size = 1500) {
   return(list(img = img, extent = c(xmin, xmax, ymin, ymax) / s))
 }
 
-# Tissue viewer plot: cropped tissue image with the spots of the window drawn at their physical size for the current zoom.
+# Outline of each spot in full-resolution pixels (plot y = negated image row): disc (20 vertices) or square, used to draw spots
+# at their physical size whatever the zoom
+spot_outline_polygons <- function(spots, radius_px, square = FALSE) {
+  theta <- if (square) c(0.25, 0.75, 1.25, 1.75) * pi else seq(0, 2 * pi, length.out = 21)[-21]
+  r <- if (square) radius_px * sqrt(2) else radius_px
+  nv <- length(theta); n <- nrow(spots)
+  data.frame(px = rep(spots$x, each = nv) + r * rep(cos(theta), n), py = rep(spots$y_plot, each = nv) + r * rep(sin(theta), n),
+             id = rep(seq_len(n), each = nv), value = rep(spots$value, each = nv))
+}
+
+# Tissue viewer plot: cropped tissue image with the spots of the window drawn at their physical size.
 # spots: data.frame with x, y (full-resolution pixels, y = image row) and value (factor = clusters, numeric = gene or QC metric),
 # or NULL to draw the tissue image alone.
 # view: window c(xmin, xmax, ymin, ymax); crop: result of crop_tissue_image() or NULL.
-# panel_px: plot size in points (1 pt = 1 px in Shiny at 72 dpi), used to turn the spot diameter into a ggplot point size.
+# Up to max_shapes spots are drawn as discs / squares in image units, so a 55 um spot (or an 8 / 16 um bin) keeps its size at every
+# zoom (points in screen units were capped at 25 pt and shrank to 21 um at x32, leaving gaps between HD bins). Above max_shapes
+# (zoomed-out Visium HD) spots are points sized from panel_px (plot size in points), where they are a pixel or two wide anyway.
 # The y axis is the negated image row, so the tissue keeps its orientation without a reversed scale (brush coordinates stay simple).
 build_tissue_viewer_plot <- function(spots, view, crop = NULL, value_label = "", cluster_colors = NULL, highlight = NULL,
                                      spot_diameter_px = 10, spot_shape = 16, size_factor = 1, spot_alpha = 0.8, image_alpha = 1,
-                                     show_labels = FALSE, show_legend = TRUE, panel_px = c(1000, 750)) {
+                                     show_labels = FALSE, show_legend = TRUE, panel_px = c(1000, 750), max_shapes = 20000) {
   draw_spots <- !is.null(spots)
   # Window corners as a blank layer: the x / y scales exist even when no spot is drawn (tissue-only view, brush zoom still works)
   p <- ggplot(data.frame(x = view[1:2], y_plot = -view[3:4]), aes(x = x, y = y_plot)) + geom_blank()
@@ -756,29 +847,40 @@ build_tissue_viewer_plot <- function(spots, view, crop = NULL, value_label = "",
     is_discrete <- is.factor(spots$value)
     # Continuous values: highest values drawn last so they stay visible on top
     if (!is_discrete) spots <- spots[order(spots$value, na.last = FALSE), , drop = FALSE]
+    use_shapes <- nrow(spots) <= max_shapes
+    aes_name <- if (use_shapes) "fill" else "colour"
     # Points per full-resolution pixel: coord_fixed keeps the aspect ratio, so the tighter dimension sets the scale
     usable_w <- panel_px[1] * (if (show_legend) 0.82 else 0.95); usable_h <- panel_px[2] * 0.95
     pt_per_px <- min(usable_w / (view[2] - view[1]), usable_h / (view[4] - view[3]))
-    point_size <- min(max(spot_diameter_px * pt_per_px * size_factor / ggplot2::.pt, 0.05), 25)
+    point_size <- max(spot_diameter_px * pt_per_px * size_factor / ggplot2::.pt, 0.05)
+    # One spot layer: physical shapes (fill) or points (colour); fixed_colour draws every spot in one colour
+    spot_layer <- function(d, alpha, fixed_colour = NULL) {
+      if (use_shapes) {
+        poly <- spot_outline_polygons(d, radius_px = spot_diameter_px * size_factor / 2, square = spot_shape == 15)
+        if (!is.null(fixed_colour)) return(geom_polygon(data = poly, aes(x = px, y = py, group = id), fill = fixed_colour, colour = NA, alpha = alpha, inherit.aes = FALSE))
+        return(geom_polygon(data = poly, aes(x = px, y = py, group = id, fill = value), colour = NA, alpha = alpha, inherit.aes = FALSE))
+      }
+      if (!is.null(fixed_colour)) return(geom_point(data = d, color = fixed_colour, alpha = alpha, size = point_size, shape = spot_shape))
+      return(geom_point(data = d, aes(color = value), alpha = alpha, size = point_size, shape = spot_shape))
+    }
     if (is_discrete) {
       if (!is.null(highlight) && highlight %in% levels(spots$value)) {
         # Highlighted cluster in color, every other spot in light grey
         in_hl <- spots$value == highlight
-        p <- p + geom_point(data = spots[!in_hl, , drop = FALSE], color = "#BDBDBD", alpha = spot_alpha * 0.4, size = point_size, shape = spot_shape) +
-          geom_point(data = spots[in_hl, , drop = FALSE], aes(color = value), alpha = spot_alpha, size = point_size, shape = spot_shape)
+        p <- p + spot_layer(spots[!in_hl, , drop = FALSE], spot_alpha * 0.4, fixed_colour = "#BDBDBD") + spot_layer(spots[in_hl, , drop = FALSE], spot_alpha)
       } else {
-        p <- p + geom_point(data = spots, aes(color = value), alpha = spot_alpha, size = point_size, shape = spot_shape)
+        p <- p + spot_layer(spots, spot_alpha)
       }
-      if (!is.null(cluster_colors)) p <- p + scale_color_manual(values = cluster_colors, name = value_label)
-      p <- p + guides(color = guide_legend(override.aes = list(size = 4, alpha = 1)))
+      if (!is.null(cluster_colors)) p <- p + scale_discrete_manual(aesthetics = aes_name, values = cluster_colors, name = value_label)
+      p <- p + do.call(guides, stats::setNames(list(guide_legend(override.aes = if (use_shapes) list(alpha = 1) else list(size = 4, alpha = 1))), aes_name))
       if (show_labels && nrow(spots) > 0) {
         # Label each cluster at the median position of its spots in the window
         centers <- stats::aggregate(cbind(x, y_plot) ~ value, data = spots, FUN = stats::median)
         p <- p + geom_label(data = centers, aes(x = x, y = y_plot, label = value), inherit.aes = FALSE, size = 3.5, alpha = 0.8)
       }
     } else {
-      p <- p + geom_point(data = spots, aes(color = value), alpha = spot_alpha, size = point_size, shape = spot_shape) +
-        scale_color_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "Spectral")), name = value_label)
+      p <- p + spot_layer(spots, spot_alpha) +
+        scale_colour_gradientn(colours = rev(RColorBrewer::brewer.pal(11, "Spectral")), name = value_label, aesthetics = aes_name)
     }
   }
   p <- p + coord_fixed(xlim = c(view[1], view[2]), ylim = c(-view[4], -view[3]), expand = FALSE) +
@@ -1054,10 +1156,13 @@ build_colocalization_map <- function(spots, categories, crop = NULL, view, point
 colocalization_by_cluster <- function(spatial_df, params, clusters) {
   cl <- as.character(clusters[spatial_df$spot_id])
   cl[is.na(cl)] <- "No cluster"
-  rows <- list(data.frame(cluster = cl[spatial_df$gene1_positive & spatial_df$gene1_has_neighbor], direction = paste(params$gene1, "next to", params$gene2)),
-               data.frame(cluster = cl[spatial_df$gene2_positive & spatial_df$gene2_has_neighbor], direction = paste(params$gene2, "next to", params$gene1)))
+  # One block per direction with at least one spot: with "bidirectional" off the second direction is not computed (0 spots),
+  # and data.frame(cluster = character(0), direction = "...") failed with "differing number of rows: 0, 1"
+  direction_rows <- function(sel, label) if (any(sel)) data.frame(cluster = cl[sel], direction = label, stringsAsFactors = FALSE) else NULL
+  rows <- list(direction_rows(spatial_df$gene1_positive & spatial_df$gene1_has_neighbor, paste(params$gene1, "next to", params$gene2)),
+               direction_rows(spatial_df$gene2_positive & spatial_df$gene2_has_neighbor, paste(params$gene2, "next to", params$gene1)))
   d <- do.call(rbind, rows)
-  if (nrow(d) == 0) return(data.frame(cluster = character(0), direction = character(0), n_spots = integer(0)))
+  if (is.null(d) || nrow(d) == 0) return(data.frame(cluster = character(0), direction = character(0), n_spots = integer(0)))
   out <- as.data.frame(table(cluster = d$cluster, direction = d$direction), stringsAsFactors = FALSE)
   names(out)[3] <- "n_spots"
   out <- out[out$n_spots > 0, , drop = FALSE]

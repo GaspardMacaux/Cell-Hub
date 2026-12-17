@@ -743,6 +743,15 @@ extract_integration_info <- function(seurat_obj) {
 # Returns:
 #   A named character vector of hex colors, or NULL if nothing credible found.
 # ============================================================================
+# Stored cluster colours after a rename: the new name takes the colour of the old one (the old key is kept, so Undo finds it
+# again); when the new name already exists (merge), its own colour is kept. Without this every custom colour was lost,
+# because the colours are applied only when they cover every cluster name
+rename_cluster_colors <- function(colors, old_name, new_name) {
+  if (is.null(colors) || !old_name %in% names(colors) || new_name %in% names(colors)) return(colors)
+  colors[[new_name]] <- colors[[old_name]]
+  return(colors)
+}
+
 find_stored_colors <- function(obj, cluster_names = NULL, min_overlap = 0.6) {
   hex_pattern <- "^#[0-9A-Fa-f]{6}([0-9A-Fa-f]{2})?$"
   
@@ -981,4 +990,18 @@ get_cluster_colors_merge <- function(seurat_object) {
   }
   message("Using Seurat default colors for multiple datasets")
   return(NULL)
+}
+
+group_colors_merge <- function(seurat_object, column) {
+  # Colour of every value of 'column', computed on the whole object: a plot of a subset (one dataset) keeps the colour each value
+  # has on the full plot instead of restarting the default palette at its first colour
+  if (is.null(seurat_object) || is.null(column)) return(NULL)
+  values <- if (identical(column, "ident")) Idents(seurat_object) else seurat_object@meta.data[[column]]
+  if (is.null(values)) return(NULL)
+  lv <- cluster_levels(values)
+  if (length(lv) == 0) return(NULL)
+  # Stored cluster colours are used when they name every value of the column (e.g. the cluster column itself)
+  stored <- get_cluster_colors_merge(seurat_object)
+  if (!is.null(stored) && !is.null(names(stored)) && all(lv %in% names(stored))) return(stored[lv])
+  stats::setNames(scales::hue_pal()(length(lv)), lv)
 }

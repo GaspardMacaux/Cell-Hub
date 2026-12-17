@@ -153,7 +153,7 @@ run_singler_annotation <- function(seurat_obj, reference, label_column = "label.
 
 # Read an annotated reference: a Seurat object, or a Cell-Hub list with a $seurat element
 read_reference_object <- function(path) {
-  obj <- readRDS(path)
+  obj <- read_rds_upload(path)
   if (is.list(obj) && !inherits(obj, "Seurat") && inherits(obj$seurat, "Seurat")) obj <- obj$seurat
   if (!inherits(obj, "Seurat")) stop("The reference file must contain a Seurat object")
   if (!"RNA" %in% names(obj@assays)) stop("The reference must contain an 'RNA' assay")
@@ -235,3 +235,26 @@ annotation_assay_merge <- function(obj) {
   if ("RNA" %in% names(obj@assays)) "RNA" else DefaultAssay(obj)
 }
 
+
+# Settings of the label transfer checked against the ranges of the interface (numeric fields accept any typed value).
+# max_cells = 0 keeps every reference cell; a positive value below 50 left too few cells for anchor scoring (k.score = 30)
+# Agreement threshold of a confident cluster (percent), shared by the label transfer and SingleR
+min_agreement_message <- "Min. agreement for a confident cluster must be between 10 and 100 %"
+valid_min_agreement <- function(min_agreement) {
+  return(is.numeric(min_agreement) && length(min_agreement) == 1 && is.finite(min_agreement) && min_agreement >= 10 && min_agreement <= 100)
+}
+check_min_agreement <- function(min_agreement) {
+  if (!valid_min_agreement(min_agreement)) stop(min_agreement_message, call. = FALSE)
+  return(invisible(TRUE))
+}
+
+check_label_transfer_settings <- function(dims, max_cells, min_score, min_agreement) {
+  in_range <- function(x, low, high) is.numeric(x) && length(x) == 1 && is.finite(x) && x >= low && x <= high
+  if (!in_range(dims, 5, 100) || dims != round(dims)) stop("PCA dimensions must be a whole number between 5 and 100")
+  if (!in_range(max_cells, 0, 10000) || max_cells != round(max_cells) || (max_cells > 0 && max_cells < 50)) {
+    stop("Max. reference cells per label must be 0 (all cells) or a whole number between 50 and 10,000")
+  }
+  if (!in_range(min_score, 0, 1)) stop("Min. prediction score per cell must be between 0 and 1")
+  if (!in_range(min_agreement, 10, 100)) stop("Min. agreement for a confident cluster must be between 10 and 100 %")
+  return(invisible(TRUE))
+}

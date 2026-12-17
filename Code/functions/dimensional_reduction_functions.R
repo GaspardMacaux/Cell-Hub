@@ -697,7 +697,11 @@ get_integration_reduction <- function(object) {
 style_cluster_umap <- function(plot, label_mode = "legend", label_size = 5, bold_labels = FALSE, dark_mode = FALSE, remove_axes = FALSE, id = "ident") {
   # Display layer for a cluster DimPlot stored without labels: cluster names on the UMAP, in the side legend, both or none,
   # bold names, black background and axes removal. The input plot is not modified, so every option can stay reactive.
-  stopifnot(inherits(plot, "ggplot"), label_mode %in% c("plot", "legend", "both", "none"), is.numeric(label_size), label_size > 0)
+  stopifnot(inherits(plot, "ggplot"), label_mode %in% c("plot", "legend", "both", "none"))
+  # Range of the "Name size" field (1 to 20): 1e6 reached grid and crashed R (segfault), 0 / -1 gave the raw stopifnot text
+  if (!is.numeric(label_size) || length(label_size) != 1 || !is.finite(label_size) || label_size < 1 || label_size > 20) {
+    stop("the name size must be a number between 1 and 20", call. = FALSE)
+  }
   if (!id %in% colnames(plot$data)) stop(sprintf("Column '%s' not found in the plot data: cluster names cannot be placed", id))
   text_color <- if (isTRUE(dark_mode)) "white" else "black"
   font_face  <- if (isTRUE(bold_labels)) "bold" else "plain"
@@ -722,4 +726,19 @@ style_cluster_umap <- function(plot, label_mode = "legend", label_size = 5, bold
   }
   if (isTRUE(remove_axes)) styled <- styled + NoAxes()
   return(styled)
+}
+
+# Number of dimensions of a reduction used by a step: a whole number between min_dims and the number of components of the
+# reduction. Letters, decimals, 0 or negative values gave raw Seurat errors (or 1:2.5 silently used 2 dimensions), and
+# larger values were silently reduced
+check_reduction_dims <- function(n_dims, n_available, min_dims = 2) {
+  if (!is.numeric(n_dims) || length(n_dims) != 1 || !is.finite(n_dims) || n_dims != round(n_dims) || n_dims < min_dims || n_dims > n_available) {
+    stop(sprintf("Dimensions must be a whole number between %d and %d (the number of components of the reduction)", min_dims, n_available), call. = FALSE)
+  }
+  return(as.integer(n_dims))
+}
+
+# 3D UMAP: at least 3 dimensions (three UMAP components)
+check_umap3d_dims <- function(n_dims, n_available) {
+  return(check_reduction_dims(n_dims, n_available, min_dims = 3))
 }

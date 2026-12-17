@@ -88,6 +88,24 @@ find10XFolder <- function(base_dir) {
     return(matched)
   }
   folders <- list.dirs(base_dir, recursive = TRUE, full.names = TRUE)
+  folders <- folders[!grepl("__MACOSX", folders, fixed = TRUE)]
+  # Every folder holding a 10x set, and the number of matrix files in each: a ZIP of several samples (GEO archive with GSM
+  # prefixes, one folder per sample) loaded the first one only, with nothing said
+  hits <- Filter(Negate(is.null), lapply(folders, function(f) {
+    if (is.null(matchFilesInFolder(f))) return(NULL)
+    n_mtx <- sum(grepl("matrix.*\\.mtx(\\.gz)?$", tolower(list.files(f)), perl = TRUE))
+    list(folder = f, n_matrix = n_mtx)
+  }))
+  hit_folders <- vapply(hits, `[[`, character(1), "folder")
+  # cellranger multi / count outputs: the filtered matrix is the cell matrix; the raw one holds every barcode (empty droplets)
+  if (length(hit_folders) > 1 && any(grepl("filtered", hit_folders))) hits <- hits[!grepl("raw_feature_bc_matrix|/raw[^/]*$", hit_folders)]
+  n_samples <- sum(vapply(hits, `[[`, numeric(1), "n_matrix"))
+  if (length(hits) > 1 || n_samples > 1) {
+    where <- vapply(hits, function(h) substring(h$folder, nchar(base_dir) + 2), character(1))
+    stop(sprintf("This ZIP holds %d samples (%s): it must hold one sample. Load one ZIP per sample, and use the Multiple datasets module to analyse several samples together.",
+                 max(n_samples, length(hits)), paste(head(ifelse(nzchar(where), where, "top folder"), 5), collapse = ", ")), call. = FALSE)
+  }
+  folders <- vapply(hits, `[[`, character(1), "folder")
   for (folder in folders) {
     matched <- matchFilesInFolder(folder)
     if (is.null(matched)) next
@@ -484,6 +502,16 @@ convertSCEToSeurat <- function(sce, log_function = message) {
   # Seurat requires unique, non-empty feature and cell names
   rownames(sce) <- make.unique(as.character(rownames(sce)))
   colnames(sce) <- make.unique(as.character(colnames(sce)))
+  # Ensembl IDs as row names with the symbols in rowData (DropletUtils::read10xCounts, CELLxGENE): the symbols are used, so that
+  # genes can be found by name and the mitochondrial genes matched
+  rd <- as.data.frame(SummarizedExperiment::rowData(sce))
+  sym_col <- intersect(c("Symbol", "symbol", "gene_name", "feature_name", "gene_symbols", "SYMBOL"), colnames(rd))
+  if (length(sym_col) > 0 && mean(grepl("^ENS[A-Z]*G[0-9]+", rownames(sce))) > 0.5) {
+    sym <- as.character(rd[[sym_col[1]]]); ok <- !is.na(sym) & nzchar(sym)
+    new_names <- rownames(sce); new_names[ok] <- sym[ok]
+    rownames(sce) <- make.unique(new_names)
+    log_function(sprintf("Ensembl IDs replaced by the gene symbols of rowData$%s (%d genes)", sym_col[1], sum(ok)), "info")
+  }
   seurat_obj <- Seurat::as.Seurat(sce, counts = "counts", data = if (has_log) "logcounts" else NULL)
   # as.Seurat names the assay after mainExpName() or "originalexp": the app expects "RNA"
   current_assay <- DefaultAssay(seurat_obj)
@@ -492,6 +520,13 @@ convertSCEToSeurat <- function(sce, log_function = message) {
   if (!has_log) {
     log_function("No 'logcounts' assay found: running LogNormalize", "info")
     seurat_obj <- NormalizeData(seurat_obj, verbose = FALSE)
+  } else {
+    # scater / scran logcounts are log2(x + 1); Seurat reads the data layer as natural logarithms (expm1 in the fold changes,
+    # dot plots), so every log2 fold change was wrong. Converted to natural log: ln(x + 1) = log2(x + 1) * ln(2)
+    lc <- SeuratObject::LayerData(seurat_obj[["RNA"]], layer = "data")
+    SeuratObject::LayerData(seurat_obj[["RNA"]], layer = "data") <- lc * log(2)
+    msg <- "The logcounts of the SingleCellExperiment (log2, scater/scran convention) were converted to natural logarithms, the scale used by Seurat."
+    log_function(msg, "info"); seurat_obj@misc$load_warnings <- c(seurat_obj@misc$load_warnings, msg)
   }
   seurat_obj <- cleanH5ADFactors(seurat_obj, log_function)
   log_function(sprintf("✓ Converted to Seurat (%d reduction(s): %s)", length(seurat_obj@reductions),
@@ -536,7 +571,7 @@ loadSeuratObject <- function(rds_path, add_dataset_column = FALSE, dataset_name 
     log_function("✓ H5AD loaded as Seurat object", "success")
   } else {
     log_function("Loading Seurat object from RDS...", "info")
-    loaded_data <- readRDS(rds_path)
+    loaded_data <- read_rds_upload(rds_path)
     if (is.list(loaded_data) && !is.null(loaded_data$seurat) && !is.null(loaded_data$cellchat)) {
       log_function("✓ Detected combined Seurat + CellChat file", "success")
       log_function(paste("  Found", length(loaded_data$cellchat), "CellChat object(s)"), "info")
@@ -549,6 +584,9 @@ loadSeuratObject <- function(rds_path, add_dataset_column = FALSE, dataset_name 
                            paste(names(loaded_data$cellchat), collapse = ", ")), "info")
         log_function("  (Use CellChat module to load full analysis)", "info")
       }
+    } else if (inherits(loaded_data, "cell_data_set")) {
+      # A Monocle object (Trajectory download) is a SingleCellExperiment whose conversion failed with a raw message
+      stop("This file holds a Monocle 3 object (Trajectory module): load it in the Trajectory module, or load a Seurat object here")
     } else if (inherits(loaded_data, "SingleCellExperiment")) {
       # Bioconductor objects (scater/scran workflows) are converted to Seurat before any other step
       log_function("✓ Detected SingleCellExperiment object", "success")
@@ -586,9 +624,20 @@ loadSeuratObject <- function(rds_path, add_dataset_column = FALSE, dataset_name 
     for (assay_name in names(seuratObj@assays)) {
       if (inherits(seuratObj[[assay_name]], "Assay") &&
           !inherits(seuratObj[[assay_name]], "Assay5")) {
+        # The "integrated" assay of a Standard (CCA) integration has no counts and only the integration features: it stays
+        # a v3 Assay, as IntegrateData builds it (converted, it lost its variable features and Scale + PCA reselected them,
+        # which undid the integration after a session reload)
+        v3_counts <- methods::slot(seuratObj[[assay_name]], "counts")
+        if (assay_name == "integrated" || length(v3_counts) == 0 || ncol(v3_counts) == 0) {
+          log_function(paste("  Assay", assay_name, "kept in v3 format (no counts: integration assay)"), "info")
+          next
+        }
         tryCatch({
           log_function(paste("  Converting assay:", assay_name), "info")
+          # as(..., "Assay5") drops the variable features: restored after the conversion
+          var_features <- VariableFeatures(seuratObj[[assay_name]])
           seuratObj[[assay_name]] <- as(seuratObj[[assay_name]], "Assay5")
+          if (length(var_features) > 0) VariableFeatures(seuratObj[[assay_name]]) <- var_features
           log_function(paste("  ✓", assay_name, "converted to Assay5"), "success")
         }, error = function(e) {
           log_function(paste("  ✗ Failed to convert", assay_name, ":",
@@ -597,13 +646,79 @@ loadSeuratObject <- function(rds_path, add_dataset_column = FALSE, dataset_name 
       }
     }
   }
-  # Ensure a usable default assay
+  # Single assay with another name (as.Seurat() of a SingleCellExperiment gives "originalexp"): renamed RNA, the name every module
+  # reads (raw messages such as "'nFeature_RNA' not found" at each step), with the QC columns recomputed under the RNA name
+  if (!"RNA" %in% names(seuratObj@assays) && length(seuratObj@assays) == 1) {
+    old_name <- names(seuratObj@assays)[1]
+    seuratObj <- tryCatch({
+      obj <- RenameAssays(seuratObj, assay.name = old_name, new.assay.name = "RNA")
+      log_function(sprintf("Assay '%s' renamed RNA", old_name), "info"); obj
+    }, error = function(e) { log_function(paste("Assay could not be renamed:", conditionMessage(e)[1]), "warning"); seuratObj })
+  }
   if ("RNA" %in% names(seuratObj@assays)) {
+    cnt_layers <- grep("^counts", SeuratObject::Layers(seuratObj[["RNA"]]), value = TRUE)
+    if (length(cnt_layers) > 0) {
+      cnt <- tryCatch(SeuratObject::LayerData(seuratObj[["RNA"]], layer = cnt_layers[1]), error = function(e) NULL)
+      if (!is.null(cnt) && ncol(cnt) == ncol(seuratObj)) {
+        md <- seuratObj@meta.data
+        if (!"nCount_RNA" %in% colnames(md)) seuratObj$nCount_RNA <- Matrix::colSums(cnt)
+        if (!"nFeature_RNA" %in% colnames(md)) seuratObj$nFeature_RNA <- Matrix::colSums(cnt > 0)
+        # Objects made outside Cell-Hub often name the column percent_mito, pct_counts_mt or subsets_Mito_percent, or have none:
+        # the QC tab needs percent.mt ("No cells found", raw "'percent.mt' not found")
+        if (!"percent.mt" %in% colnames(md)) {
+          mt_genes <- grep("^[Mm][Tt]-", rownames(cnt), value = TRUE)
+          seuratObj$percent.mt <- if (length(mt_genes) > 0) 100 * Matrix::colSums(cnt[mt_genes, , drop = FALSE]) / pmax(Matrix::colSums(cnt), 1) else 0
+          msg <- if (length(mt_genes) > 0) sprintf("percent.mt computed from the counts (%d mitochondrial genes, MT-/mt- prefix).", length(mt_genes))
+                 else "No mitochondrial gene (MT-/mt- prefix) found in this object: percent.mt is 0 for every cell and the mitochondrial filter has no effect."
+          log_function(msg, if (length(mt_genes) > 0) "info" else "warning")
+          if (length(mt_genes) == 0) seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg)
+        }
+      }
+    }
+  }
+  # Ensure a usable default assay. An SCTransform object keeps SCT active: its PCA and graphs (SCT_nn / SCT_snn) were built on it,
+  # and resetting RNA made clustering and PCA fail after a reload ("Provided graph.name not present in Seurat object")
+  if (identical(DefaultAssay(seuratObj), "SCT") && "SCT" %in% names(seuratObj@assays)) {
+    log_function("SCTransform object: SCT kept as the active assay", "info")
+  } else if ("RNA" %in% names(seuratObj@assays)) {
     DefaultAssay(seuratObj) <- "RNA"
   } else {
     first_assay <- names(seuratObj@assays)[1]
     DefaultAssay(seuratObj) <- first_assay
     log_function(paste("No RNA assay found — using", first_assay, "as default"), "info")
+  }
+  # Objects normalized with RC (relative counts, no logarithm; no longer offered): markers, heatmaps and dot plots read the data
+  # layer as log values (fold changes of 1e137 or Inf). Log-normalized again from the counts, with a message
+  rc_used <- tryCatch(any(vapply(seuratObj@commands, function(cmd) identical(cmd@assay.used, "RNA") && identical(cmd@params$normalization.method, "RC"), logical(1))), error = function(e) FALSE)
+  if (rc_used && "RNA" %in% names(seuratObj@assays)) {
+    seuratObj <- tryCatch({
+      obj <- NormalizeData(seuratObj, assay = "RNA", normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
+      msg <- "This object was normalized with RC (relative counts, not on a log scale): the RNA data were log-normalized again (LogNormalize) so that fold changes and plots are correct."
+      log_function(msg, "warning"); obj@misc$load_warnings <- c(obj@misc$load_warnings, msg); obj
+    }, error = function(e) seuratObj)
+  }
+  if ("RNA" %in% names(seuratObj@assays)) {
+    rna_layers <- SeuratObject::Layers(seuratObj[["RNA"]])
+    counts_layers <- grep("^counts", rna_layers, value = TRUE)
+    # RNA without normalized values (objects normalized with SCTransform only): gene plots and markers on RNA failed or showed raw
+    # counts; log-normalized here so that RNA can be used next to SCT
+    if (length(grep("^data", rna_layers)) == 0 && length(counts_layers) > 0) {
+      seuratObj <- tryCatch({
+        obj <- NormalizeData(seuratObj, assay = "RNA", normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
+        log_function("RNA assay had no normalized values: log-normalized (LogNormalize) for gene plots and differential expression", "info")
+        obj
+      }, error = function(e) { log_function(paste("RNA assay could not be log-normalized:", conditionMessage(e)[1]), "warning"); seuratObj })
+    }
+    # Counts that are not raw integer counts (log values copied into counts, or no counts) were treated as UMI counts without a word:
+    # normalization, UMI thresholds and pseudobulk then gave wrong values. Said at load, as for h5ad files
+    if (!any(grepl("counts", seuratObj@misc$load_warnings %||% character(0)))) {
+      msg <- if (length(counts_layers) == 0) {
+        "The RNA assay has no raw counts: normalization, UMI thresholds and the pseudobulk test cannot be used with this object (its normalized values are used for plots and markers)."
+      } else if (!is_integer_matrix(SeuratObject::LayerData(seuratObj[["RNA"]], layer = counts_layers[1]))) {
+        "The 'counts' layer of the RNA assay holds non-integer values (normalized or corrected data, not raw UMI counts): do not normalize it again, and UMI thresholds and the pseudobulk test do not apply."
+      } else NULL
+      if (!is.null(msg)) { log_function(msg, "warning"); seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg) }
+    }
   }
   # Check and preserve cluster colors
   if (!is.null(seuratObj@misc$cluster_colors)) {
@@ -683,13 +798,48 @@ loadSeuratObject <- function(rds_path, add_dataset_column = FALSE, dataset_name 
   }
   return(seuratObj)
 }
+# TRUE when the stored values of a counts matrix (first 1,000 non-zero values) are whole numbers
+is_integer_matrix <- function(m) {
+  values <- if (inherits(m, "dgCMatrix")) head(m@x, 1000) else head(as.vector(as.matrix(m[seq_len(min(nrow(m), 200)), , drop = FALSE])), 1000)
+  return(length(values) > 0 && all(abs(values - round(values)) < 1e-9))
+}
+
+# Raw counts stored by scanpy in an AnnData layer (layers/counts, raw_counts or raw), as a genes x cells dgCMatrix.
+# AnnData stores cells x genes: a CSR matrix of cells x genes has the same arrays as a CSC matrix of genes x cells.
+# n_genes / n_cells orient a dense layer. Returns list(matrix, name), or NULL when the file has no such layer.
+read_h5ad_counts_layer <- function(h5ad_path, n_genes, n_cells, layer_names = c("counts", "raw_counts", "raw")) {
+  h5 <- hdf5r::H5File$new(h5ad_path, mode = "r")
+  on.exit(try(h5$close_all(), silent = TRUE), add = TRUE)
+  paths <- paste0("layers/", layer_names)
+  path <- paths[vapply(paths, function(p) h5$exists("layers") && h5$exists(p), logical(1))][1]
+  if (is.na(path)) return(NULL)
+  node <- h5[[path]]
+  if (inherits(node, "H5D")) {
+    # Dense layer: oriented genes x cells whatever the order in which hdf5r returns the dimensions
+    m <- node$read()
+    if (identical(as.integer(dim(m)), as.integer(c(n_cells, n_genes)))) m <- t(m)
+    return(list(matrix = methods::as(Matrix::Matrix(m, sparse = TRUE), "CsparseMatrix"), name = path))
+  }
+  encoding <- if (node$attr_exists("encoding-type")) hdf5r::h5attr(node, "encoding-type") else "csr_matrix"
+  shape <- as.integer(hdf5r::h5attr(node, "shape"))
+  x <- as.numeric(node[["data"]]$read()); i <- as.integer(node[["indices"]]$read()); p <- as.integer(node[["indptr"]]$read())
+  if (identical(encoding, "csr_matrix")) {
+    m <- Matrix::sparseMatrix(i = i + 1L, p = p, x = x, dims = c(shape[2], shape[1]))
+  } else {
+    m <- Matrix::t(Matrix::sparseMatrix(i = i + 1L, p = p, x = x, dims = c(shape[1], shape[2])))
+  }
+  return(list(matrix = methods::as(m, "CsparseMatrix"), name = path))
+}
+
 get_umap_reduction <- function(seurat_obj) {
   # Detect the best available UMAP reduction.
   # Prefers "umap", then "wnn.umap" (multiome WNN), then any reduction containing "umap".
   reductions <- names(seurat_obj@reductions)
   if ("umap" %in% reductions) return("umap")
   if ("wnn.umap" %in% reductions) return("wnn.umap")
+  # Imported UMAPs (Xumap_ of an h5ad) and umap.unintegrated come last: a UMAP computed on the integration is preferred
   umap_like <- reductions[grepl("umap", reductions, ignore.case = TRUE)]
+  umap_like <- c(umap_like[!grepl("^X|unintegrated", umap_like)], umap_like[grepl("^X|unintegrated", umap_like)])
   if (length(umap_like) > 0) return(umap_like[1])
   return(NULL)
 }
@@ -713,37 +863,38 @@ materializeIdentsAsColumn <- function(seurat_obj, column_name = "ClusterIdents",
 }
 
 
-generateInitialPlot <- function(seurat_obj, remove_axes = FALSE, remove_legend = FALSE,cluster_col = NULL) {
-  # Generate initial clustering plot with color restoration
+# Order in which cluster labels are drawn and coloured: factor levels when the values are a factor, numeric order for
+# cluster numbers ("2" before "10"), alphabetical otherwise. Seurat assigns its default colours in this order.
+cluster_levels <- function(values) {
+  if (is.factor(values)) return(levels(droplevels(values)))
+  values <- unique(as.character(values[!is.na(values)]))
+  numbers <- suppressWarnings(as.numeric(values))
+  if (length(values) > 0 && !anyNA(numbers)) return(values[order(numbers)])
+  return(sort(values))
+}
+
+generateInitialPlot <- function(seurat_obj, remove_axes = FALSE, remove_legend = FALSE, cluster_col = NULL) {
+  # Clustering UMAP coloured by the active identities, with the stored cluster colours when they cover every identity
   # Args:
   #   seurat_obj: Seurat object
   #   remove_axes: Remove axes from plot
   #   remove_legend: Remove legend from plot
+  #   cluster_col: kept for compatibility (the plot follows the active identities)
   # Returns:
-  #   List with plot and updated seurat object
-  
-  if (is.null(seurat_obj) || !"umap" %in% names(seurat_obj@reductions)) {
-    return(NULL)
-  }
-  
-  # Handle cluster colors
-  if (!is.null(seurat_obj@misc$cluster_colors)) {
+  #   List with plot and seurat object, or NULL when the object has no UMAP-like reduction
+  # Any UMAP-like reduction is used (an h5ad X_umap is imported as "Xumap_"); only "umap" was accepted before
+  reduction <- if (!is.null(seurat_obj)) get_umap_reduction(seurat_obj) else NULL
+  if (is.null(reduction)) return(NULL)
+  plot <- DimPlot(seurat_obj, reduction = reduction, group.by = "ident", label = FALSE) + ggtitle("")
+  # Stored colours applied by identity name, in the identity order, only when they cover every identity
+  stored <- seurat_obj@misc$cluster_colors
+  idents <- cluster_levels(Idents(seurat_obj))
+  if (!is.null(stored) && length(idents) > 0 && all(idents %in% names(stored))) {
     message("Restoring cluster colors from Seurat object.")
-    colors <- seurat_obj@misc$cluster_colors
-    # Create plot with custom colors
-    plot <- DimPlot(seurat_obj, group.by = "ident", label = FALSE) +
-      ggtitle("") +
-      scale_color_manual(values = colors)
-  } else {
-    message("No cluster colors found. Using Seurat default colors.")
-    
-    plot <- DimPlot(seurat_obj, group.by = "ident", label = FALSE) + 
-      ggtitle("")
+    plot <- plot + scale_color_manual(values = unlist(stored)[idents], breaks = idents)
   }
-  
   if (remove_axes) { plot <- plot + NoAxes() }
   if (remove_legend) { plot <- plot + NoLegend() }
-  
   return(list(plot = plot, seurat_obj = seurat_obj))
 }
 
@@ -1036,68 +1187,42 @@ loadFromH5AD <- function(h5ad_path, dataset_type = "snRNA",
     stop("Package 'schard' is required to read .h5ad files. ",
          "Install via: remotes::install_github('cellgeni/schard')")
   }
-  # ── Step 1: Pre-read h5ad var to detect Ensembl IDs and find gene symbol column ──
-  gene_symbols <- NULL
+  # ── Step 1: Ensembl ID -> gene symbol map from var and raw/var ──
+  # Built by name, not by position: CELLxGENE files name the index of var after its column (attribute "_index", e.g. "feature_id"),
+  # and Scanpy files keep all genes in raw/var while var holds the variable genes only. Both layouts kept the Ensembl IDs
+  # (percent.mt = 0 for every cell, genes not found by their symbol)
+  symbol_map <- NULL
+  ensembl_pattern <- "^ENS[A-Z]*G[0-9]+"
+  read_h5_column <- function(group, name) {
+    obj <- group[[name]]
+    if (inherits(obj, "H5Group") && obj$exists("categories") && obj$exists("codes")) obj[["categories"]]$read()[obj[["codes"]]$read() + 1L] else obj$read()
+  }
   tryCatch({
     h5 <- hdf5r::H5File$new(h5ad_path, mode = "r")
     on.exit(try(h5$close_all(), silent = TRUE), add = TRUE)
-    if (h5$exists("var")) {
-      var_group <- h5[["var"]]
-      var_cols <- names(var_group)
-      # Read current var index (will become rownames in schard output)
-      var_index <- NULL
-      if ("_index" %in% var_cols) {
-        idx_obj <- var_group[["_index"]]
-        var_index <- if (inherits(idx_obj, "H5Group") && idx_obj$exists("categories") && idx_obj$exists("codes")) {
-          idx_obj[["categories"]]$read()[idx_obj[["codes"]]$read() + 1L]
-        } else {
-          idx_obj$read()
+    for (grp in c("raw/var", "var")) {
+      if (!h5$exists(grp)) next
+      var_group <- h5[[grp]]; var_cols <- names(var_group)
+      index_name <- tryCatch(as.character(hdf5r::h5attr(var_group, "_index")), error = function(e) "_index")
+      if (!index_name %in% var_cols) index_name <- if ("_index" %in% var_cols) "_index" else NA_character_
+      if (is.na(index_name)) next
+      var_index <- as.character(read_h5_column(var_group, index_name))
+      if (mean(grepl(ensembl_pattern, var_index)) <= 0.5) next
+      symbol_candidates <- c("feature_name", "gene_short_name", "gene_symbols", "gene_symbol", "gene_name", "symbol", "name")
+      for (cand in symbol_candidates) {
+        col_name <- var_cols[tolower(var_cols) == tolower(cand) & var_cols != index_name][1]
+        if (is.na(col_name)) next
+        values <- as.character(read_h5_column(var_group, col_name))
+        if (length(values) == length(var_index) && mean(grepl(ensembl_pattern, values)) < 0.5 && mean(!is.na(values) & nzchar(values)) > 0.9) {
+          bad <- is.na(values) | values == ""; values[bad] <- var_index[bad]
+          m <- stats::setNames(values, var_index)
+          symbol_map <- if (is.null(symbol_map)) m else c(symbol_map, m[setdiff(names(m), names(symbol_map))])
+          log_function(sprintf("Gene symbols found in %s/%s (%d genes)", grp, col_name, length(values)), "info")
+          break
         }
-      }
-      # Check if index looks like Ensembl IDs
-      ensembl_pattern <- "^ENS[A-Z]*G[0-9]+"
-      if (!is.null(var_index) && mean(grepl(ensembl_pattern, var_index)) > 0.5) {
-        log_function(paste0("Detected Ensembl IDs in var index (", length(var_index), " genes)"), "info")
-        # Search for gene symbol column
-        symbol_candidates <- c("feature_name", "gene_short_name", "gene_symbols",
-                               "gene_symbol", "gene_name", "symbol", "name")
-        var_cols_lower <- tolower(var_cols)
-        for (cand in symbol_candidates) {
-          match_idx <- which(var_cols_lower == tolower(cand))
-          if (length(match_idx) > 0) {
-            col_name <- var_cols[match_idx[1]]
-            col_obj <- var_group[[col_name]]
-            values <- if (inherits(col_obj, "H5Group") && col_obj$exists("categories") && col_obj$exists("codes")) {
-              col_obj[["categories"]]$read()[col_obj[["codes"]]$read() + 1L]
-            } else {
-              col_obj$read()
-            }
-            # Verify it contains actual gene symbols, not more Ensembl IDs
-            if (mean(grepl(ensembl_pattern, values)) < 0.5 && mean(nchar(values) > 0) > 0.9) {
-              log_function(paste("Found gene symbol column:", col_name), "info")
-              # Handle NA/empty
-              bad <- is.na(values) | values == ""
-              values[bad] <- var_index[bad]
-              # Handle duplicates
-              n_dupes <- sum(duplicated(values))
-              if (n_dupes > 0) {
-                log_function(paste("Resolving", n_dupes, "duplicate gene symbols"), "info")
-                values <- make.unique(values)
-              }
-              gene_symbols <- values
-              log_function(paste("Examples:", paste(head(gene_symbols, 5), collapse = ", ")), "info")
-              break
-            }
-          }
-        }
-        if (is.null(gene_symbols)) {
-          log_function("No gene symbol column found — keeping Ensembl IDs", "warning")
-          log_function(paste("Available var columns:", paste(var_cols, collapse = ", ")), "info")
-        }
-      } else {
-        log_function("Gene names already appear to be symbols — no remapping needed", "info")
       }
     }
+    if (is.null(symbol_map)) log_function("Gene names kept as in the file (no Ensembl index with a symbol column)", "info")
   }, error = function(e) {
     log_function(paste("Var pre-read failed:", conditionMessage(e)[1]), "warning")
   })
@@ -1118,6 +1243,12 @@ loadFromH5AD <- function(h5ad_path, dataset_type = "snRNA",
     stop("schard returned a non-Seurat object")
   }
   # ── Step 3: Apply gene symbol remapping if detected ──
+  gene_symbols <- NULL
+  if (!is.null(symbol_map) && mean(grepl(ensembl_pattern, rownames(seuratObj))) > 0.5) {
+    mapped <- unname(symbol_map[rownames(seuratObj)]); miss <- is.na(mapped); mapped[miss] <- rownames(seuratObj)[miss]
+    gene_symbols <- make.unique(mapped)
+    log_function(sprintf("Ensembl IDs mapped to symbols: %d of %d genes", sum(!miss), length(mapped)), "info")
+  }
   if (!is.null(gene_symbols) && length(gene_symbols) == nrow(seuratObj)) {
     log_function("Applying Ensembl → gene symbol remapping...", "info")
     # Extract counts, rename, rebuild — one shot, before Seurat caches anything
@@ -1148,24 +1279,73 @@ loadFromH5AD <- function(h5ad_path, dataset_type = "snRNA",
                        "but object has", nrow(seuratObj), "— skipping remap"), "warning")
   }
   # ── Step 4: Verify counts ──
-  counts_layer <- tryCatch(
-    LayerData(seuratObj, assay = names(seuratObj@assays)[1], layer = "counts"),
-    error = function(e) NULL
-  )
+  assay_name <- names(seuratObj@assays)[1]
+  counts_layer <- tryCatch(LayerData(seuratObj, assay = assay_name, layer = "counts"), error = function(e) NULL)
   if (is.null(counts_layer) || length(counts_layer) == 0) {
     stop("No counts matrix found in H5AD - cannot proceed")
   }
-  sample_values <- if (inherits(counts_layer, "dgCMatrix")) {
-    head(counts_layer@x, 1000)
-  } else {
-    head(as.vector(counts_layer), 1000)
-  }
-  is_integer_like <- length(sample_values) > 0 && all(abs(sample_values - round(sample_values)) < 1e-9)
+  is_integer_like <- is_integer_matrix(counts_layer)
+  counts_from_layer <- FALSE
+  # Scanpy layout: X holds normalized values and the raw counts are in a layer. schard reads X as counts, so the layer
+  # replaces them (UMI totals, percent.mt and pseudobulk were computed from normalized values); X is kept as the data layer
   if (!is_integer_like) {
+    raw_layer <- tryCatch(read_h5ad_counts_layer(h5ad_path, nrow(counts_layer), ncol(counts_layer)), error = function(e) {
+      log_function(paste("Counts layer could not be read:", conditionMessage(e)[1]), "warning")
+      NULL
+    })
+    layer_ok <- !is.null(raw_layer) && all(dim(raw_layer$matrix) == dim(counts_layer))
+    if (!is.null(raw_layer) && !layer_ok) {
+      # A counts layer of another size cannot be matched to X: X stays as counts, and the user is told (not only the log)
+      msg <- sprintf("The counts layer (%s, %d genes x %d cells) does not match X (%d genes x %d cells) and was ignored: the normalized X values are used as counts, so UMI totals, mitochondrial percentages and pseudobulk tests will be wrong.",
+                     raw_layer$name, nrow(raw_layer$matrix), ncol(raw_layer$matrix), nrow(counts_layer), ncol(counts_layer))
+      log_function(msg, "warning")
+      seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg)
+    }
+    if (layer_ok) {
+      layer_values <- if (inherits(raw_layer$matrix, "dgCMatrix")) raw_layer$matrix@x else as.vector(raw_layer$matrix)
+      if (any(!is.finite(layer_values)) || any(layer_values < 0)) {
+        layer_ok <- FALSE
+        msg <- paste0("The counts layer (", raw_layer$name, ") holds negative or missing values and was ignored: the normalized X values are used as counts.")
+        log_function(msg, "warning")
+        seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg)
+      } else if (!is_integer_matrix(raw_layer$matrix)) {
+        # Non-integer counts are legitimate (ambient RNA correction by SoupX or CellBender): used, with a warning
+        msg <- paste0("The counts layer (", raw_layer$name, ") holds non-integer values (for example after ambient RNA correction): it is used as counts, but the pseudobulk test needs integer counts.")
+        log_function(msg, "warning")
+        seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg)
+      }
+    }
+    if (layer_ok) {
+      raw_counts <- raw_layer$matrix
+      dimnames(raw_counts) <- dimnames(counts_layer)
+      LayerData(seuratObj, assay = assay_name, layer = "data") <- counts_layer
+      LayerData(seuratObj, assay = assay_name, layer = "counts") <- raw_counts
+      seuratObj[[paste0("nCount_", assay_name)]] <- Matrix::colSums(raw_counts)
+      seuratObj[[paste0("nFeature_", assay_name)]] <- Matrix::colSums(raw_counts > 0)
+      # percent.mt computed from X values is replaced by the value from the raw counts
+      seuratObj@meta.data$percent.mt <- NULL
+      log_function(paste0("✓ Raw counts read from ", raw_layer$name, " (X kept as the normalized data layer)"), "success")
+      is_integer_like <- TRUE
+      counts_from_layer <- TRUE
+    }
+  }
+  if (!is_integer_like && !isTRUE(counts_from_layer)) {
     log_function("⚠️ counts matrix contains non-integer values", "warning")
     log_function("This H5AD likely stores normalized data - downstream QC may produce wrong results", "warning")
+    # Without a usable counts layer the user is told in the interface, not only in the module log
+    if (length(seuratObj@misc$load_warnings) == 0) {
+      seuratObj@misc$load_warnings <- "X holds non-integer (normalized) values and the file has no usable counts layer: they are used as counts, so UMI totals, mitochondrial percentages and pseudobulk tests will be wrong."
+    }
+  } else if (isTRUE(counts_from_layer)) {
+    log_function("✓ Counts taken from the counts layer", "success")
   } else {
     log_function("✓ Counts matrix appears integer-valued", "success")
+    # X holds raw counts and no normalized values exist: the data layer was a copy of the counts, so DE, log2FC (Inf) and
+    # plots ran on raw counts. Log-normalized here, as the RDS and SingleCellExperiment loaders do, and the user is told
+    seuratObj <- NormalizeData(seuratObj, assay = assay_name, normalization.method = "LogNormalize", scale.factor = 10000, verbose = FALSE)
+    msg <- "X holds raw counts: they were log-normalized at load (LogNormalize, scale factor 10,000)."
+    log_function(paste("✓", msg), "success")
+    seuratObj@misc$load_warnings <- c(seuratObj@misc$load_warnings, msg)
   }
   # ── Step 5: Metadata ──
   seuratObj@project.name <- tools::file_path_sans_ext(basename(h5ad_path))

@@ -8,6 +8,8 @@
 # ==============================================================================
 
 spatial_transcriptomic_server <- function(input, output, session) {
+  # Typed value of a numeric field checked against the limits shown by the interface (stops with a message naming the field)
+  num_in <- function(id, integer = FALSE, min = NULL, max = NULL, label = NULL) check_ui_number(input[[id]], id, get_ui_numeric_ranges(), integer, min, max, label)
   
   ############################## Reactive state ##############################
   
@@ -62,7 +64,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   bind_download_state("download_coloc_bar", function() req(coloc_results()))
   bind_download_state("download_coloc_results", function() req(coloc_results()))
   bind_download_state("download_svg_table", function() req(svg_results()))
-  bind_download_state("download_svg_plot", function() req(spatial_obj(), input$svg_plot_gene))
+  bind_download_state("download_svg_plot", function() req(spatial_obj(), svg_results(), input$svg_plot_gene))
   bind_download_state("download_spatial_markers", function() req(spatial_marker_results_reactive()))
   
   ############################## Internal helpers ##############################
@@ -80,6 +82,19 @@ spatial_transcriptomic_server <- function(input, output, session) {
     }
   }
   
+  # Results of the previous dataset, cleared when a new ZIP or RDS is loaded: the plots below are (re)defined by the observers that
+  # compute them, so they kept showing the previous dataset (and the violin / feature / dot plot downloads exported it)
+  clear_spatial_results <- function() {
+    for (rv in list(spatial_feature_plot_reactive, spatial_violin_plot_reactive, spatial_dot_plot_reactive, svg_results)) rv(NULL)
+    for (id in c("spatial_tissue_plot", "spatial_vlnplot", "spatial_qc_violin", "spatial_feature_scatter", "spatial_scatter1", "spatial_scatter2",
+                 "spatial_variable_features", "spatial_elbow_plot", "spatial_umap_clusters", "spatial_tissue_clusters",
+                 "spatial_feature_plots", "spatial_dotplot", "spatial_violin_plot")) {
+      # Empty placeholder with a fixed height: with the automatic height of an empty output the first display of the tab
+      # logged "figure margins too large"
+      output[[id]] <- renderPlot(NULL, height = 400)
+    }
+  }
+
   # Human-readable processing status (QC → Normalized → Sketched → PCA → Clustered)
   get_processing_status <- function() {
     obj <- spatial_obj()
@@ -132,6 +147,26 @@ spatial_transcriptomic_server <- function(input, output, session) {
     return(obj)
   }
   
+  # QC slider maxima follow the data: fixed maxima of 8,000 genes / 50,000 UMI made the richest spots impossible to keep
+  # (the default thresholds are unchanged; only the end of each slider moves)
+  update_qc_slider_maxima <- function(obj) {
+    md <- obj@meta.data
+    if (all(c("nFeature_Spatial", "nCount_Spatial") %in% colnames(md))) {
+      max_f <- max(8000, ceiling(max(md$nFeature_Spatial, na.rm = TRUE) / 1000) * 1000)
+      max_c <- max(50000, ceiling(max(md$nCount_Spatial, na.rm = TRUE) / 10000) * 10000)
+      updateSliderInput(session, "spatial_nFeature_range", max = max_f)
+      updateSliderInput(session, "spatial_nCount_range", max = max_c)
+    }
+  }
+
+  # Species that does not match the data: no gene matches the mitochondrial pattern, percent.mt is 0 and the MT filter does nothing
+  warn_no_mt_genes <- function(obj) {
+    if (identical(obj@misc$n_mt_genes, 0L)) {
+      showNotification(paste0("No mitochondrial gene matches the species '", input$spatial_species_choice %||% "mouse",
+                              "': percent.mt is 0 for every spot and the MT filter has no effect. Check the species."), type = "warning", duration = 15)
+    }
+  }
+
   # Co-localization scale for a spot / bin size: spot size field and default distance, the nearest neighbours
   # (100 um centre-to-centre for standard Visium spots, 2 bins for Visium HD; below the grid pitch only the same spot counts)
   update_coloc_scale <- function(spot_size_um) {
@@ -159,13 +194,17 @@ spatial_transcriptomic_server <- function(input, output, session) {
     obj <- spatial_obj()
     assays <- names(obj@assays)
     available_assays(assays)
-    if (identical(assays, last_assay_choices)) return()
-    last_assay_choices <<- assays
+    # Expression menus offer normalized assays only (the raw Spatial assay after SCTransform gave raw errors)
+    norm_assays <- normalized_assay_names(obj)
+    if (identical(list(assays, norm_assays), last_assay_choices)) return()
+    last_assay_choices <<- list(assays, norm_assays)
+    default_norm <- if (DefaultAssay(obj) %in% norm_assays) DefaultAssay(obj) else norm_assays[1]
     # Analysis assay of the PCA card: the default assay (SCT after SCTransform, Spatial otherwise)
-    updateSelectInput(session, "spatial_assay_select", choices = assays, selected = DefaultAssay(obj))
-    updateSelectInput(session, "spatial_viz_assay", choices = assays, selected = DefaultAssay(obj))
+    # Normalized assays only: after SCT the raw Spatial assay was offered and PCA refused it
+    updateSelectInput(session, "spatial_assay_select", choices = norm_assays, selected = default_norm)
+    updateSelectInput(session, "spatial_viz_assay", choices = norm_assays, selected = default_norm)
     # The co-localization assay menu had static choices and broke after SCT normalization
-    updateSelectInput(session, "coloc_assay", choices = assays, selected = DefaultAssay(obj))
+    updateSelectInput(session, "coloc_assay", choices = norm_assays, selected = default_norm)
   }))
   
   # Current assay information
@@ -194,7 +233,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Set the default assay of the Seurat object
   observeEvent(input$set_default_assay, run_safely("Default assay", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     tryCatch({
       obj <- spatial_obj()
       selected_assay <- input$spatial_default_assay
@@ -212,6 +251,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
         showNotification("Selected assay not found", type = "error")
       }
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error setting assay:", conditionMessage(e)[1]), type = "error")
     })
   }))
@@ -262,12 +303,15 @@ spatial_transcriptomic_server <- function(input, output, session) {
       # A new dataset invalidates every state derived from the previous one (Visium barcodes repeat across slides,
       # so a stale spot selection would point to spots of the new slide)
       sketching_applied(FALSE); selected_assay("Spatial"); spatial_cluster_names(NULL); coloc_results(NULL)
-      section_selection(character(0)); spatial_marker_results_reactive(NULL); viewer_selected_spot(NULL)
+      section_selection(character(0)); spatial_marker_results_reactive(NULL); viewer_selected_spot(NULL); clear_spatial_results()
       update_spatial_object(spatial_data, list(qc_applied = FALSE, normalized = FALSE, pca_computed = FALSE, clustered = FALSE))
       update_coloc_scale(staged$spot_size_um)
       showNotification(paste0("Spatial data loaded successfully! Spots: ", format(ncol(spatial_data), big.mark = ","), ", Genes: ", format(nrow(spatial_data), big.mark = ",")), type = "message", duration = 8)
+      warn_no_mt_genes(spatial_data); update_qc_slider_maxima(spatial_data)
       message("=== SPATIAL LOADING COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== SPATIAL LOADING ERROR ===", conditionMessage(e)))
       showNotification(paste("Error loading spatial data:", conditionMessage(e)), type = "error", duration = 15)
     }, finally = {
@@ -296,12 +340,22 @@ spatial_transcriptomic_server <- function(input, output, session) {
         species = input$spatial_species_choice %||% "mouse",
         log_function = message
       )
+      # A single-cell object has no tissue image or spot coordinates: it was accepted as a "Visium HD object"
+      if (length(loaded_obj@images) == 0) stop("This object has no tissue image or spot coordinates: it is not a spatial (Visium) object. Load single-cell objects in the Single or Multiple module.")
+      # Merged slides (several images): Moran's I, co-localization, sections and the viewer read the first image only, so their
+      # numbers covered part of the spots while the maps showed every slide
+      if (length(loaded_obj@images) > 1) {
+        n_first <- length(SeuratObject::Cells(loaded_obj@images[[1]]))
+        showNotification(sprintf("This object holds %d tissue images (%s). Spatially variable genes, co-localization, tissue sections and the viewer use the first image only (%s, %s of %s spots); clusters, markers and maps use every spot. Analyse each slide from its own object for complete spatial statistics.",
+                                 length(loaded_obj@images), paste(names(loaded_obj@images), collapse = ", "), names(loaded_obj@images)[1],
+                                 format(n_first, big.mark = ","), format(ncol(loaded_obj), big.mark = ",")), type = "warning", duration = 25)
+      }
       # Orientation of the spots on the tissue image and spot / bin size
       loaded_obj <- check_loaded_spatial_object(loaded_obj)
       # A new dataset invalidates every state derived from the previous one: results, spot selection (Visium barcodes
       # repeat across slides), marker table, cluster names (NULL lets the initializer restore the object's own annotation)
       coloc_results(NULL); section_selection(character(0)); spatial_marker_results_reactive(NULL)
-      spatial_cluster_names(NULL); viewer_selected_spot(NULL); selected_assay(DefaultAssay(loaded_obj))
+      spatial_cluster_names(NULL); viewer_selected_spot(NULL); selected_assay(DefaultAssay(loaded_obj)); clear_spatial_results()
       # Detect processing state from object contents
       has_spatial <- "Spatial" %in% names(loaded_obj@assays)
       has_images <- length(loaded_obj@images) > 0
@@ -338,10 +392,11 @@ spatial_transcriptomic_server <- function(input, output, session) {
       # Update UI selectors
       assay_names <- names(loaded_obj@assays)
       available_assays(assay_names)
+      viz_assays <- normalized_assay_names(loaded_obj)
       updateSelectInput(session, "spatial_assay_select",
-                        choices = assay_names, selected = DefaultAssay(loaded_obj))
+                        choices = viz_assays, selected = if (DefaultAssay(loaded_obj) %in% viz_assays) DefaultAssay(loaded_obj) else viz_assays[1])
       updateSelectInput(session, "spatial_viz_assay",
-                        choices = assay_names, selected = DefaultAssay(loaded_obj))
+                        choices = viz_assays, selected = if (DefaultAssay(loaded_obj) %in% viz_assays) DefaultAssay(loaded_obj) else viz_assays[1])
       # Build success message
       info_parts <- c()
       if (has_spatial) info_parts <- c(info_parts, "Spatial data")
@@ -356,10 +411,13 @@ spatial_transcriptomic_server <- function(input, output, session) {
                if (length(info_parts) > 0) paste(" |", paste(info_parts, collapse = ", ")) else ""),
         type = "message", duration = 8)
       removeModal()
+      warn_no_mt_genes(loaded_obj); update_qc_slider_maxima(loaded_obj)
       # Bin size of the co-localization tab, or a question when a Visium HD bin size is unknown (after the loading modal is closed)
       if (is.null(loaded_obj@misc$spot_size_um)) show_bin_size_modal(loaded_obj) else update_coloc_scale(loaded_obj@misc$spot_size_um)
       message("=== SPATIAL OBJECT LOADING COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== SPATIAL OBJECT LOADING ERROR ===", conditionMessage(e)[1]))
       removeModal()
       showNotification(paste("Error loading spatial object:", conditionMessage(e)[1]),
@@ -382,6 +440,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
   observeEvent(list(input$spatial_file, input$load_spatial_seurat_file), {
     run_safely("Spatially variable genes reset", persistent = FALSE, {
       svg_results(NULL)
+      # The gene of the previous analysis stayed selected: its plot was redrawn on the new object (raw 'layer "data" is not found')
+      updateSelectizeInput(session, "svg_plot_gene", choices = character(0), selected = character(0), server = TRUE)
     })
   }, ignoreInit = TRUE)
   
@@ -408,6 +468,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       message("=== IMAGE REPLACED SUCCESSFULLY ===")
       showNotification(paste("High-res image loaded:", paste(new_dims, collapse = "x")), type = "message")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message("ERROR: ", e$message)
       message("Traceback: ")
       print(traceback())
@@ -457,6 +519,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       spatial_obj(obj)
       showNotification(paste("Tissue image switched to", input$spatial_image_resolution), type = "message")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error:", conditionMessage(e)[1]), type = "error", duration = 10)
       # Put the selector back on the image still displayed
       active <- obj@misc$active_tissue_image
@@ -530,16 +594,20 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   observeEvent(input$detect_sections, {
     run_safely("Tissue section detection", {
-      req(spatial_obj())
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
       showModal(modalDialog(title = "Tissue sections", "Detecting separate tissue sections...", easyClose = FALSE, footer = NULL))
       # finally closes the modal; the error itself is reported by run_safely
       tryCatch({
-        sections <- detect_tissue_sections(spatial_obj(), max_gap_pitch = input$section_max_gap %||% 2, min_spots = input$section_min_spots %||% 50)
+        sections <- detect_tissue_sections(spatial_obj(), max_gap_pitch = check_number(input$section_max_gap, "Maximum gap", 1, 20),
+                                           min_spots = check_number(input$section_min_spots, "Minimum section size", 1, 100000, integer = TRUE))
         spatial_obj(add_tissue_sections_to_object(spatial_obj(), sections))
         n_sections <- sum(sections$summary$section != "Debris")
         n_debris <- sum(sections$summary$n_spots[sections$summary$section == "Debris"])
         showNotification(sprintf("%d section(s) detected%s. Name them and assign sample and condition below.", n_sections,
                                  if (n_debris > 0) sprintf(", %d spots in small fragments (Debris)", n_debris) else ""), type = "message", duration = 8)
+        kept <- spatial_obj()@misc$tissue_sections_kept_columns
+        if (length(kept) > 0) showNotification(sprintf("The object's own columns %s are kept as %s: the section assignment writes sample, condition and section.",
+                                                        paste(kept, collapse = ", "), paste0(kept, "_original", collapse = ", ")), type = "warning", duration = 15)
       }, finally = removeModal())
     })
   })
@@ -576,7 +644,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Remove every spot of the ticked sections (every downstream result is recomputed on the remaining spots)
   observeEvent(input$remove_checked_sections, {
     run_safely("Section removal", {
-      req(spatial_obj())
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
       obj <- spatial_obj()
       if (!"section_detected" %in% colnames(obj@meta.data)) {
         showNotification("Detect the tissue sections first", type = "warning")
@@ -597,7 +665,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
       obj <- subset(obj, cells = keep)
       for (col in intersect(c("section", "section_detected"), colnames(obj@meta.data))) obj@meta.data[[col]] <- droplevels(obj@meta.data[[col]])
       spatial_obj(obj)
-      section_selection(character(0)); svg_results(NULL); coloc_results(NULL)
+      section_selection(character(0)); svg_results(NULL); coloc_results(NULL); spatial_marker_results_reactive(NULL)
       showNotification(sprintf("Section(s) %s removed (%s spots)", paste(ticked, collapse = ", "), format(n_removed, big.mark = ",")), type = "message", duration = 6)
     })
   })
@@ -605,7 +673,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Remove the spots labelled Debris from the object (every downstream result is recomputed on the remaining spots)
   observeEvent(input$remove_debris_spots, {
     run_safely("Debris removal", {
-      req(spatial_obj())
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
       obj <- spatial_obj()
       if (!"section" %in% colnames(obj@meta.data) || !any(obj$section == "Debris", na.rm = TRUE)) {
         showNotification("No spot is labelled Debris", type = "warning")
@@ -616,7 +684,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
       obj <- subset(obj, cells = keep)
       obj$section <- droplevels(obj$section); obj$section_detected <- droplevels(obj$section_detected)
       spatial_obj(obj)
-      svg_results(NULL); coloc_results(NULL)
+      svg_results(NULL); coloc_results(NULL); spatial_marker_results_reactive(NULL)
       showNotification(sprintf("%s debris spots removed", format(n_removed, big.mark = ",")), type = "message", duration = 6)
     })
   })
@@ -649,7 +717,9 @@ spatial_transcriptomic_server <- function(input, output, session) {
     p <- build_tissue_viewer_plot(spots = spots, view = view, crop = crop_tissue_image(tissue, view, display_size = 1600), value_label = group,
                                   cluster_colors = colors, spot_diameter_px = obj@images[[1]]@scale.factors$spot %||% 10,
                                   spot_shape = if ((obj@misc$spot_size_um %||% 55) < 50) 15 else 16, size_factor = input$section_pt_size %||% 1.6,
-                                  spot_alpha = 0.8, image_alpha = 1, show_labels = FALSE, show_legend = TRUE, panel_px = c(width_px, 650))
+                                  spot_alpha = 0.8, image_alpha = 1, show_labels = FALSE, show_legend = TRUE, panel_px = c(width_px, 650),
+                                  # Overview of the whole slide with an enlarged point size factor: points, as before
+                                  max_shapes = 0)
     # One readable label per group (section, sample or condition), Debris excluded
     labelled <- spots[!spots$value %in% c("Debris", "Not assigned"), , drop = FALSE]
     if (nrow(labelled) > 0) {
@@ -687,7 +757,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Remove the selected spots from the object (every downstream result is recomputed on the remaining spots)
   observeEvent(input$remove_selected_spots, {
     run_safely("Spot removal", {
-      req(spatial_obj())
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
       selected <- intersect(section_selection(), colnames(spatial_obj()))
       if (length(selected) == 0) {
         showNotification("Draw a rectangle on the map to select spots first", type = "warning")
@@ -698,14 +768,14 @@ spatial_transcriptomic_server <- function(input, output, session) {
       for (col in intersect(c("section", "section_detected"), colnames(obj@meta.data))) obj@meta.data[[col]] <- droplevels(obj@meta.data[[col]])
       spatial_obj(obj)
       section_selection(character(0))
-      svg_results(NULL); coloc_results(NULL)
+      svg_results(NULL); coloc_results(NULL); spatial_marker_results_reactive(NULL)
       showNotification(sprintf("%s spots removed (%s remaining)", format(length(selected), big.mark = ","), format(ncol(obj), big.mark = ",")), type = "message", duration = 6)
     })
   })
   
   # Apply the names, samples and conditions typed in the assignment table (same name = merged sections)
   observeEvent(input$apply_sections, run_safely("Tissue section assignment", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     info <- spatial_obj()@misc$tissue_sections
     if (is.null(info) || !"section_detected" %in% colnames(spatial_obj()@meta.data)) {
       showNotification("Detect the tissue sections first", type = "warning")
@@ -726,7 +796,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Generate QC plots (QC metrics are computed on the counts layer)
   observeEvent(input$spatial_qc_plots, run_safely("QC plots", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     tryCatch({
       obj <- spatial_obj()
       options(warn = -1)  # Suppress warnings for plotting
@@ -792,6 +862,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       options(warn = 0)
       showNotification("QC plots generated successfully!", type = "message")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       options(warn = 0)
       showNotification(paste("Error generating QC plots:", conditionMessage(e)[1]), type = "error")
     })
@@ -799,7 +871,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Apply exactly the user's thresholds and record them; data-driven bounds are only suggested on failure
   observeEvent(input$apply_spatial_qc, run_safely("QC filtering", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     tryCatch({
       showModal(modalDialog(
         title = "Applying QC Filters",
@@ -854,6 +926,9 @@ spatial_transcriptomic_server <- function(input, output, session) {
       obj <- obj[, keep_cells]
       # Record the thresholds actually applied, for the report and reproducibility
       obj@misc$qc_params <- c(filters, list(tissue_filter = isTRUE(input$filter_tissue_spots), spots_before = original_spots, spots_after = ncol(obj)))
+      # Markers, spatially variable genes, co-localization and gene plots computed on the spots before this QC are no longer valid
+      spatial_marker_results_reactive(NULL); svg_results(NULL); coloc_results(NULL)
+      spatial_dot_plot_reactive(NULL); spatial_violin_plot_reactive(NULL)
       update_spatial_object(obj, list(qc_applied = TRUE))
       filtered_spots <- ncol(obj)
       removal_rate <- round((1 - filtered_spots / original_spots) * 100, 1)
@@ -864,6 +939,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       showNotification(success_message, type = "message", duration = 10)
       removeModal()
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       removeModal()
       showNotification(paste("QC failed:", conditionMessage(e)[1]), type = "error")
     })
@@ -888,7 +965,15 @@ spatial_transcriptomic_server <- function(input, output, session) {
       }
       n_spots <- ncol(obj)
       method  <- (input$norm_method %||% "Normalize")
-      nvar_in <- (input$spatial_var_features %||% 3000)
+      # -5 / empty / letters gave raw errors, 2.5 became 2
+      nvar_in <- check_number(input$spatial_var_features, "Number of variable features", 1000, 8000, integer = TRUE)
+      # SCTransform on a whole Visium HD sample (113,885 bins at 16 um) exhausted the memory and killed R (every session lost):
+      # refused above 50,000 spots, where the standard normalization is used
+      if (identical(method, "SCT") && n_spots > 50000) {
+        showNotification(sprintf("SCTransform is limited to 50,000 spots (this object has %s): its residual matrices do not fit in memory and the R session would crash. Use the standard normalization for Visium HD bins.",
+                                 format(n_spots, big.mark = ",")), type = "warning", duration = 15)
+        return()
+      }
       message(sprintf("Starting normalization | spots=%s | method=%s | nvar=%s",
                       format(n_spots, big.mark = ","), method, nvar_in))
       showModal(modalDialog(
@@ -906,31 +991,33 @@ spatial_transcriptomic_server <- function(input, output, session) {
       method_used <- "none"
       if (identical(method, "SCT")) {
         message("=== PATH: SCTransform ===")
-        # SCTransform on the Spatial assay creates the 'SCT' assay
+        # SCTransform on the Spatial assay creates the 'SCT' assay; variable.features.n was omitted, so the field was ignored (always 3,000)
         if (requireNamespace("glmGamPoi", quietly = TRUE)) {
           message("glmGamPoi available — using method='glmGamPoi'")
           obj <- Seurat::SCTransform(
             object = obj, assay = "Spatial", new.assay.name = "SCT",
-            method = "glmGamPoi", verbose = FALSE
+            method = "glmGamPoi", variable.features.n = nvar_in, verbose = FALSE
           )
-          method_used <- "SCTransform (glmGamPoi)"
+          method_used <- sprintf("SCTransform (glmGamPoi, nfeatures=%d)", nvar_in)
         } else {
           message("glmGamPoi NOT available — falling back to default SCTransform")
           obj <- Seurat::SCTransform(
             object = obj, assay = "Spatial", new.assay.name = "SCT",
-            verbose = FALSE
+            variable.features.n = nvar_in, verbose = FALSE
           )
-          method_used <- "SCTransform (default)"
+          method_used <- sprintf("SCTransform (default, nfeatures=%d)", nvar_in)
         }
         normalization_success <- TRUE
       } else {
         message("=== PATH: Classic Normalize + VST variable features ===")
-        # Classic path; cap the number of variable features on very large datasets
-        nfeatures_use <- if (n_spots > 10000) {
-          message(sprintf("Large dataset detected (>10k). Using min(1000, %d) variable features.", nvar_in))
-          min(1000L, as.integer(nvar_in))
-        } else {
-          as.integer(nvar_in)
+        # The number typed is used as is: above 10,000 spots it was silently capped to 1,000 (the field minimum), so the field had
+        # no effect on Visium HD. ScaleData keeps a dense spots x variable features matrix: its size is announced for large datasets
+        nfeatures_use <- as.integer(nvar_in)
+        if (n_spots > 10000) {
+          scaled_gb <- n_spots * nfeatures_use * 8 / 1024^3
+          message(sprintf("Large dataset (%d spots): %d variable features, scaled matrix about %.1f GB", n_spots, nfeatures_use, scaled_gb))
+          showNotification(sprintf("Large dataset (%s spots): scaling %s variable features needs about %.1f GB of memory. Lower 'Variable Features' if the session runs out of memory.",
+                                   format(n_spots, big.mark = ","), format(nfeatures_use, big.mark = ","), scaled_gb), type = "warning", duration = 15)
         }
         # Normalize + variable features on Spatial, then ScaleData
         message("Running NormalizeData...")
@@ -950,12 +1037,20 @@ spatial_transcriptomic_server <- function(input, output, session) {
       if (!normalization_success) stop("All normalization methods failed")
       # Variable features plot
       message("Preparing Variable Features plot...")
+      # Genes with a mean of 0 cannot sit on the log10 x axis (warning "log-10 transformation introduced infinite values"):
+      # they are dropped from the plot data (the first column of the data of VariableFeaturePlot is its x variable)
+      positive_mean_plot <- function(p) {
+        tryCatch({
+          if (is.data.frame(p$data) && ncol(p$data) > 0 && is.numeric(p$data[[1]])) p$data <- p$data[is.finite(p$data[[1]]) & p$data[[1]] > 0, , drop = FALSE]
+          p
+        }, error = function(e) p)
+      }
       output$spatial_variable_features <- renderPlot({
         tryCatch({
           if (identical(method, "SCT")) {
             # SCT stores variable features in the SCT assay
             if ("SCT" %in% Seurat::Assays(obj) && length(Seurat::VariableFeatures(obj, assay = "SCT")) > 0) {
-              Seurat::VariableFeaturePlot(obj, assay = "SCT") +
+              positive_mean_plot(Seurat::VariableFeaturePlot(obj, assay = "SCT")) +
                 ggtitle(paste("Variable Features —", method_used))
             } else {
               ggplot() + geom_text(aes(x = 0.5, y = 0.5, label = "No variable features (SCT)"), size = 6) + theme_void()
@@ -963,7 +1058,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
           } else {
             # Classic path: variable features in the Spatial assay
             if (length(Seurat::VariableFeatures(obj, assay = "Spatial")) > 0) {
-              Seurat::VariableFeaturePlot(obj, assay = "Spatial") +
+              positive_mean_plot(Seurat::VariableFeaturePlot(obj, assay = "Spatial")) +
                 ggtitle(paste("Variable Features —", method_used))
             } else {
               ggplot() + geom_text(aes(x = 0.5, y = 0.5, label = "No variable features (Spatial)"), size = 6) + theme_void()
@@ -975,6 +1070,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       })
       # Update object and notify
       message("Updating spatial object state...")
+      # Markers, spatially variable genes and co-localization computed on the previous normalization are no longer valid
+      spatial_marker_results_reactive(NULL); svg_results(NULL); coloc_results(NULL)
       update_spatial_object(obj, list(normalized = TRUE, norm_method = method))
       gc()
       message(paste("=== NORMALIZATION COMPLETED ===", method_used))
@@ -982,6 +1079,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
                        type = "message", duration = 8)
       removeModal()
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       options(warn = 0); removeModal(); gc()
       message(paste("=== NORMALIZATION ERROR ===", e$message))
       showNotification(paste("Normalization failed:", conditionMessage(e)[1],
@@ -994,7 +1093,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Run PCA on the selected analysis assay
   observeEvent(input$spatial_scale_pca, run_safely("spatial scale pca", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     if (!processing_states$normalized) {
       showNotification("Please normalize the data first!", type = "warning")
       return()
@@ -1024,8 +1123,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       # Number of PCs chosen in the PCA card, bounded by the numbers of spots and features
       n_spots <- ncol(obj)
       n_features <- nrow(obj[[assay_for_pca]])
-      requested_pcs <- suppressWarnings(as.integer(input$spatial_pca_dims %||% 30))
-      if (is.na(requested_pcs) || requested_pcs < 2) requested_pcs <- 30L
+      # Below 2, empty or letters silently became 30; 1000 ran 1000 PCs
+      requested_pcs <- check_number(input$spatial_pca_dims, "Number of PCs", 10, 50, integer = TRUE)
       max_pcs <- min(requested_pcs, n_spots - 1, n_features - 1)
       message(paste("Running PCA with", max_pcs, "components on", assay_for_pca, "assay"))
       # Seed-42 wrapper (dimensional_reduction_functions.R), parameters stored in @misc$pca_params
@@ -1039,6 +1138,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       showNotification(paste("PCA completed using", assay_for_pca, "assay"), type = "message")
       removeModal()
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       removeModal()
       showNotification(paste("PCA failed:", conditionMessage(e)[1]), type = "error")
     })
@@ -1063,9 +1164,17 @@ spatial_transcriptomic_server <- function(input, output, session) {
       if (!"pca" %in% names(obj@reductions)) {
         stop("PCA reduction not found in object")
       }
+      # The PCA must come from the assay selected for the analysis: otherwise the neighbours and clusters announced for that
+      # assay were computed on the PCA of another assay
+      pca_assay <- obj[["pca"]]@assay.used
+      selected_for_pca <- input$spatial_assay_select %||% pca_assay
+      if (!identical(pca_assay, selected_for_pca)) {
+        stop(sprintf("The PCA was computed on the %s assay, not on %s: run PCA with %s selected, or select %s again", pca_assay, selected_for_pca, selected_for_pca, pca_assay))
+      }
       # Parameters from UI inputs
-      cluster_dims <- input$spatial_cluster_dims %||% 15
-      umap_dims <- input$spatial_umap_dims %||% 30
+      # 0 ran with "0 dims", -3 / empty / letters gave raw errors
+      cluster_dims <- check_number(input$spatial_cluster_dims, "Dimensions for neighbors", 1, 50, integer = TRUE)
+      umap_dims <- check_number(input$spatial_umap_dims, "Dimensions for UMAP", 10, 50, integer = TRUE)
       available_pcs <- ncol(obj@reductions$pca@cell.embeddings)
       max_dims_neighbors <- min(cluster_dims, available_pcs)
       max_dims_umap <- min(umap_dims, available_pcs)
@@ -1133,6 +1242,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       removeModal()
       message("=== NEIGHBORS + UMAP PIPELINE COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== NEIGHBORS + UMAP ERROR ===", e$message))
       removeModal()
       showNotification(paste("Neighbors + UMAP failed:", conditionMessage(e)[1]), type = "error", duration = 10)
@@ -1156,14 +1267,13 @@ spatial_transcriptomic_server <- function(input, output, session) {
       return()
     }
     message("spatial_obj() exists and neighbors computed, proceeding...")
+    # Field range 0.1-150 checked before the run, as a warning: above 150 gave the raw "invalid first argument" of FindClusters,
+    # and an invalid value is a setting to correct, not a clustering failure
+    resolution <- tryCatch(check_number(input$spatial_resolution, "Clustering resolution", 0.1, 150), error = function(e) { showNotification(conditionMessage(e), type = "warning", duration = 8); NULL })
+    if (is.null(resolution)) return()
     tryCatch({
       # Get and validate parameters
-      resolution <- as.numeric(input$spatial_resolution)
       algorithm <- as.integer(input$spatial_cluster_algorithm)
-      if (is.na(resolution) || resolution <= 0) {
-        resolution <- 0.5
-        message("Invalid resolution, using default 0.5")
-      }
       # Restrict to 1:3 — Leiden (4) requires the leidenalg Python package, not shipped
       if (is.na(algorithm) || !algorithm %in% 1:3) {
         algorithm <- 1L
@@ -1205,7 +1315,9 @@ spatial_transcriptomic_server <- function(input, output, session) {
         message("Previous cluster annotations removed (new partition)")
       }
       spatial_cluster_names(NULL)
-      coloc_results(NULL)
+      # Markers, SVG table (top_cluster), dot and violin plots of the previous partition were still shown and exported under the
+      # new cluster numbers
+      coloc_results(NULL); spatial_marker_results_reactive(NULL); svg_results(NULL); spatial_dot_plot_reactive(NULL); spatial_violin_plot_reactive(NULL)
       # Update reactive object and state
       update_spatial_object(obj, list(clustered = TRUE))
       message("Spatial object updated with clusters")
@@ -1221,6 +1333,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       removeModal()
       message("=== FIND CLUSTERS COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== FIND CLUSTERS ERROR ===", e$message))
       removeModal()
       showNotification(paste("Clustering failed:", conditionMessage(e)[1]),
@@ -1811,13 +1925,17 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Display settings of the spatial feature plot, debounced: a burst of clicks or slider moves triggers a single redraw
   feature_display_params <- debounce(reactive({
-    list(image_size = input$spatial_image_size %||% 1, pt_size = input$spatial_pt_size %||% 1.6, brightness = input$spatial_brightness %||% 1,
+    # Invalid point size: NA, refused with a message in the plot (any value was accepted)
+    pt_size <- tryCatch(check_number(input$spatial_pt_size, "Point size", 0.1, 5), error = function(e) NA_real_)
+    list(image_size = input$spatial_image_size %||% 1, pt_size = pt_size, brightness = input$spatial_brightness %||% 1,
          alpha = input$spatial_alpha %||% 1, crop = input$spatial_crop %||% TRUE, combine = isTRUE(input$spatial_combine_plots),
          ncol = input$spatial_plot_ncol)
   }), millis = 1000)
   
   # Spatial feature plots (display settings read from feature_display_params, so they redraw without clicking again)
   observeEvent(input$show_spatial_features, run_safely("show spatial features", {
+    # Cleared first: after a refused generation the download delivered the previous figure
+    spatial_feature_plot_reactive(NULL)
     genes_from_text <- character(0)
     if (!is.null(input$spatial_genes_text) && nchar(trimws(input$spatial_genes_text)) > 0) {
       genes_from_text <- trimws(strsplit(input$spatial_genes_text, ",")[[1]])
@@ -1838,18 +1956,11 @@ spatial_transcriptomic_server <- function(input, output, session) {
       plot_obj <- spatial_obj()
       if (!current_assay %in% names(plot_obj@assays)) current_assay <- DefaultAssay(plot_obj)
       DefaultAssay(plot_obj) <- current_assay
-      # Validate genes exist in the current assay
-      available_genes <- rownames(plot_obj[[current_assay]])
-      valid_genes <- selected_genes[selected_genes %in% available_genes]
-      missing_genes <- selected_genes[!selected_genes %in% available_genes]
-      if (length(missing_genes) > 0) {
-        showNotification(paste("Missing genes:", paste(missing_genes, collapse = ", ")),
-                         type = "warning", duration = 8)
-      }
-      if (length(valid_genes) == 0) {
-        showNotification("None of the selected genes found in current assay", type = "error")
-        return()
-      }
+      # Genes matched as in the Dot and Violin plots (case ignored when the exact name is absent, e.g. snap25 -> Snap25)
+      check <- validate_gene_input(paste(selected_genes, collapse = ","), plot_obj, current_assay)
+      if (!check$ok) { showNotification(check$message, type = "error", duration = 8); return() }
+      if (!is.null(check$message)) showNotification(check$message, type = "warning", duration = 8)
+      valid_genes <- check$genes
       showModal(modalDialog(
         title = "Generating Spatial Feature Plots",
         paste("Creating plots for", length(valid_genes), "genes using", current_assay, "assay..."),
@@ -1859,6 +1970,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
       output$spatial_feature_plots <- renderPlot({
         # Debounced display settings (image size, spot size, brightness, combine)
         prm <- feature_display_params()
+        shiny::validate(shiny::need(!is.na(prm$pt_size), "Point size must be a number between 0.1 and 5"))
         if (length(plot_obj@images) == 0) {
           p <- ggplot() +
             geom_text(aes(x = 0.5, y = 0.5, label = "No spatial coordinates available"), size = 8) +
@@ -1880,12 +1992,16 @@ spatial_transcriptomic_server <- function(input, output, session) {
                                       pt.size.factor = prm$pt_size * image_size_factor, alpha = c(0.1, max_alpha), image.alpha = 0.8,
                                       stroke = 0.25 * image_size_factor)
             } else {
-              # One gene, or the first gene only when plots are not combined
-              p <- SpatialFeaturePlot(object = plot_obj, features = valid_genes[1], crop = prm$crop, slot = "data",
-                                      pt.size.factor = prm$pt_size * image_size_factor, alpha = c(0.1, max_alpha), image.alpha = 1,
-                                      stroke = 0.25 * image_size_factor) +
-                ggtitle(paste("Spatial Expression:", valid_genes[1], "(", current_assay, ")")) +
-                theme(plot.title = element_text(hjust = 0.5, size = 14 * image_size_factor))
+              # One full-size panel per gene, stacked one under the other: with "Combine" unticked only the first gene was drawn
+              # although the notification counted every gene
+              gene_panels <- lapply(valid_genes, function(g) {
+                SpatialFeaturePlot(object = plot_obj, features = g, crop = prm$crop, slot = "data",
+                                   pt.size.factor = prm$pt_size * image_size_factor, alpha = c(0.1, max_alpha), image.alpha = 1,
+                                   stroke = 0.25 * image_size_factor) +
+                  ggtitle(paste("Spatial Expression:", g, "(", current_assay, ")")) +
+                  theme(plot.title = element_text(hjust = 0.5, size = 14 * image_size_factor))
+              })
+              p <- if (length(gene_panels) == 1) gene_panels[[1]] else patchwork::wrap_plots(gene_panels, ncol = 1)
             }
             # Store the plot for downloads and the annotation tab
             spatial_feature_plot_reactive(p)
@@ -1908,9 +2024,11 @@ spatial_transcriptomic_server <- function(input, output, session) {
         n_genes <- length(valid_genes)
         # Margin for title + legend + padding
         title_legend_margin <- 150
-        if (n_genes == 1 || !prm$combine) {
-          # Single panel (one gene, or first gene only when plots are not combined)
+        if (n_genes == 1) {
           return(max(550, 600 * size_factor + title_legend_margin))
+        } else if (!prm$combine) {
+          # One full-size panel per gene, stacked
+          return(min(6000, n_genes * max(550, 600 * size_factor + title_legend_margin)))
         } else {
           ncol_val <- prm$ncol %||% min(3, n_genes)
           nrow_val <- ceiling(n_genes / ncol_val)
@@ -1922,7 +2040,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
         genes = valid_genes,
         assay = current_assay,
         parameters = list(
-          pt_size = (input$spatial_pt_size %||% 1.6) * (input$spatial_image_size %||% 1),
+          pt_size = check_number(input$spatial_pt_size, "Point size", 0.1, 5) * (input$spatial_image_size %||% 1),
           alpha = min(1, (input$spatial_alpha %||% 1) * (input$spatial_brightness %||% 1)),
           crop = input$spatial_crop %||% TRUE,
           combine = input$spatial_combine_plots,
@@ -1932,6 +2050,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       removeModal()
       showNotification(paste("Spatial plots generated for", length(valid_genes), "genes"), type = "message")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       removeModal()
       showNotification(paste("Error generating spatial plots:", conditionMessage(e)[1]), type = "error")
     })
@@ -1939,6 +2059,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Dot plot by clusters
   observeEvent(input$show_spatial_dotplot, run_safely("show spatial dotplot", {
+    # Cleared first: after a refused generation the download delivered the previous figure
+    spatial_dot_plot_reactive(NULL)
     if (is.null(spatial_obj())) { showNotification("Load a spatial dataset first.", type = "warning"); return() }
     tryCatch({
       obj <- spatial_obj()
@@ -1965,8 +2087,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
                    group.by = cluster_col,
                    scale = input$spatial_dot_scale %||% TRUE,
                    scale.by = input$spatial_dot_scale_by %||% "radius",
-                   dot.min = (input$spatial_dot_min %||% 0)/100,
-                   dot.scale = input$spatial_dot_max %||% 6,
+                   dot.min = check_number(input$spatial_dot_min, "Dot plot min", 0, 10) / 100,
+                   dot.scale = check_number(input$spatial_dot_max, "Dot plot max", 1, 20),
                    cluster.idents = FALSE,
                    cols = input$spatial_dot_colors %||% "RdYlBu") +
         theme(axis.text.x = element_text(angle = 45, hjust = 1),
@@ -1986,12 +2108,16 @@ spatial_transcriptomic_server <- function(input, output, session) {
       DefaultAssay(obj) <- original_assay
       showNotification("Dot plot generated", type = "message")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error generating dot plot:", conditionMessage(e)[1]), type = "error")
     })
   }))
   
   # Violin plot by clusters
   observeEvent(input$show_spatial_violin, run_safely("show spatial violin", {
+    # Cleared first: after a refused generation the download delivered the previous figure
+    spatial_violin_plot_reactive(NULL)
     if (is.null(spatial_obj())) { showNotification("Load a spatial dataset first.", type = "warning"); return() }
     tryCatch({
       obj <- spatial_obj()
@@ -2020,7 +2146,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
         features = valid_genes,
         assay = selected_assay,          # Explicit assay
         group.by = cluster_col,          # Group by cluster column
-        pt.size = if (input$spatial_violin_points) input$spatial_violin_pt_size else 0,
+        pt.size = if (input$spatial_violin_points) check_number(input$spatial_violin_pt_size, "Point size", 0, 2) else 0,
         log = input$spatial_violin_log,
         ncol = if (length(valid_genes) > 1) min(3, length(valid_genes)) else NULL,
         combine = TRUE,
@@ -2087,6 +2213,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       # Store in reactive value for reuse
       spatial_violin_plot_reactive(p)
       output$spatial_violin_plot <- renderPlot({
+        # Points are jittered when the plot is drawn: the same seed for the screen and every download (files differed at each click)
+        set.seed(42)
         spatial_violin_plot_reactive()
       }, height = function() {
         # Height follows the genes actually plotted (3 columns, 350 px per row), not the raw text being edited
@@ -2095,6 +2223,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       # Restore original assay
       DefaultAssay(obj) <- original_assay
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("Violin plot error:", e$message))
       showNotification(paste("Error generating violin plot:", conditionMessage(e)[1]), type = "error")
     })
@@ -2103,15 +2233,18 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Download handlers using stored plots
   output$download_spatial_features <- downloadHandler(
     filename = function() {
-      paste0("spatial_feature_", Sys.Date(), ".", input$spatial_plot_format %||% "png")
+      paste0("spatial_feature_", Sys.Date(), ".", input$spatial_features_format %||% "png")
     },
     content = function(file) {
       p <- spatial_feature_plot_reactive()
       if (!is.null(p)) {
         plot_width <- input$spatial_plot_width %||% 10
-        plot_height <- plot_width * 0.8
+        # Panels stacked one per gene when plots are not combined: the height grows with the number of genes
+        fp <- spatial_plots$feature_plots
+        n_stacked <- if (!is.null(fp) && !isTRUE(fp$parameters$combine)) max(1, length(fp$genes)) else 1
+        plot_height <- min(49, plot_width * 0.8 * n_stacked)
         # Map format to a ggsave device name
-        device_name <- switch(tolower(input$spatial_plot_format %||% "png"),
+        device_name <- switch(tolower(input$spatial_features_format %||% "png"),
                               "pdf" = "pdf",
                               "png" = "png",
                               "tiff" = "tiff",
@@ -2121,7 +2254,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
         ggsave(file, plot = p,
                width = plot_width,
                height = plot_height,
-               dpi = input$spatial_export_dpi %||% 300,
+               dpi = checked_export_dpi(input$spatial_export_dpi %||% 300, notify = TRUE),
                device = device_name)
       }
     }
@@ -2129,25 +2262,27 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   output$download_spatial_violin <- downloadHandler(
     filename = function() {
-      paste0("spatial_violin_", Sys.Date(), ".", input$spatial_plot_format %||% "png")
+      paste0("spatial_violin_", Sys.Date(), ".", input$spatial_violin_format %||% "png")
     },
     content = function(file) {
       p <- spatial_violin_plot_reactive()
       if (!is.null(p)) {
         plot_width <- input$spatial_plot_width %||% 10
         plot_height <- plot_width * 0.6
+        # Same jitter as on screen (seed 42)
+        set.seed(42)
         ggsave(file, plot = p,
                width = plot_width,
                height = plot_height,
-               dpi = input$spatial_export_dpi %||% 300,
-               device = input$spatial_plot_format %||% "png")
+               dpi = checked_export_dpi(input$spatial_export_dpi %||% 300, notify = TRUE),
+               device = input$spatial_violin_format %||% "png")
       }
     }
   )
   
   output$download_spatial_dotplot <- downloadHandler(
     filename = function() {
-      paste0("spatial_dotplot_", Sys.Date(), ".", input$spatial_plot_format %||% "png")
+      paste0("spatial_dotplot_", Sys.Date(), ".", input$spatial_dotplot_format %||% "png")
     },
     content = function(file) {
       p <- spatial_dot_plot_reactive()
@@ -2157,8 +2292,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
         ggsave(file, plot = p,
                width = plot_width,
                height = plot_height,
-               dpi = input$spatial_export_dpi %||% 300,
-               device = input$spatial_plot_format %||% "png")
+               dpi = checked_export_dpi(input$spatial_export_dpi %||% 300, notify = TRUE),
+               device = input$spatial_dotplot_format %||% "png")
       }
     }
   )
@@ -2267,7 +2402,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Apply all cluster names (builds the annotated_clusters factor)
   observeEvent(input$apply_all_spatial_names, run_safely("apply all spatial names", {
     message("=== APPLY CLUSTER NAMES STARTED ===")
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     tryCatch({
       obj <- spatial_obj()
       if (!"seurat_clusters" %in% colnames(obj@meta.data)) {
@@ -2289,6 +2424,13 @@ spatial_transcriptomic_server <- function(input, output, session) {
           message(paste("Cluster", cluster, "-> (default)", new_names[[cluster]]))
         }
       }
+      # Names longer than 60 characters made the legend wider than the figure: the annotated UMAP failed ("viewport too small")
+      # and its downloads failed in every format
+      too_long <- names(new_names)[nchar(unlist(new_names)) > 60]
+      if (length(too_long) > 0) {
+        showNotification(sprintf("Cluster names are limited to 60 characters (cluster %s): shorten them", paste(too_long, collapse = ", ")), type = "error")
+        return()
+      }
       spatial_cluster_names(new_names)
       message("Reactive values updated")
       # New annotated clusters column, relabelled level by level (identical names merge clusters)
@@ -2308,6 +2450,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
       message("Spatial object updated")
       message("=== APPLY CLUSTER NAMES COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== APPLY CLUSTER NAMES ERROR ===", e$message))
       showNotification(paste("Error applying cluster names:", conditionMessage(e)[1]), type = "error", duration = 10)
     })
@@ -2315,7 +2459,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Reset cluster names to Cluster_<n> and drop the annotation column
   observeEvent(input$reset_spatial_names, run_safely("reset spatial names", {
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     obj <- spatial_obj()
     unique_clusters <- sort(unique(as.character(obj$seurat_clusters)))
     default_names <- setNames(paste0("Cluster_", unique_clusters), unique_clusters)
@@ -2508,28 +2652,44 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Run analysis
   observeEvent(input$run_coloc_analysis, {
     run_safely("Co-localization", {
-      req(spatial_obj(), input$coloc_genes)
-      # Parse comma-separated genes
-      gene_list <- strsplit(input$coloc_genes, ",")[[1]]
-      gene_list <- trimws(gene_list)
-      gene_list <- gene_list[gene_list != ""]
-      if (length(gene_list) < 2) {
-        showNotification("Please enter at least 2 genes", type = "warning")
+      # Without data or genes the button did nothing
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
+      if (!isTruthy(trimws(input$coloc_genes %||% ""))) { showNotification("Enter at least two genes", type = "warning"); return() }
+      # Genes matched as in the Feature, Dot and Violin plots (case ignored when the exact name is absent, e.g. snap25 -> Snap25);
+      # a gene that is not found stops the analysis, since the co-localization is defined by the genes given
+      check <- validate_gene_input(input$coloc_genes, spatial_obj(), input$coloc_assay)
+      if (length(check$missing) > 0) {
+        showNotification(paste("Genes not found:", paste(check$missing, collapse = ", ")), type = "error")
         return()
       }
-      # Check existence
-      available_genes <- rownames(spatial_obj()[[input$coloc_assay]])
-      missing_genes <- gene_list[!gene_list %in% available_genes]
-      if (length(missing_genes) > 0) {
-        showNotification(paste("Genes not found:", paste(missing_genes, collapse = ", ")), type = "error")
+      if (!is.null(check$message)) showNotification(check$message, type = "warning", duration = 8)
+      # Duplicates (also after case matching: "Snap25, snap25") are removed before the count
+      gene_list <- unique(check$genes)
+      if (length(gene_list) < 2) {
+        showNotification("Please enter at least 2 different genes", type = "warning")
+        return()
+      }
+      # Distance checked here: invalid values reached the stopifnot() of the analysis and showed its raw text
+      max_distance <- input$coloc_distance_um
+      if (!is.numeric(max_distance) || length(max_distance) != 1 || !is.finite(max_distance) || max_distance < 1 || max_distance > 500) {
+        showNotification("Distance must be a number between 1 and 500 µm", type = "error")
         return()
       }
       # Physical spot / bin diameter: user value, else the one stored at load time, else the Visium spot (55 um)
+      # Invalid values were silently replaced by 55 um, and 1e5 was accepted
       spot_size_um <- input$coloc_spot_size_um
-      if (is.null(spot_size_um) || is.na(spot_size_um) || spot_size_um <= 0) spot_size_um <- spatial_obj()@misc$spot_size_um %||% 55
-      # Permutations only apply to two genes; invalid values switch the test off
-      n_perm <- suppressWarnings(as.integer(input$coloc_n_permutations %||% 0))
-      if (is.na(n_perm) || n_perm < 0) n_perm <- 0L
+      if (!is.numeric(spot_size_um) || length(spot_size_um) != 1 || !is.finite(spot_size_um) || spot_size_um < 1 || spot_size_um > 100) {
+        showNotification("Spot / bin size must be a number between 1 and 100 µm", type = "error")
+        return()
+      }
+      # Permutations only apply to two genes: a whole number from 0 (test off) to 5,000, the field maximum. Larger values were
+      # accepted and kept the single R process busy for every user (1,000,000 permutations: more than 20 minutes)
+      n_perm <- input$coloc_n_permutations
+      if (!is.numeric(n_perm) || length(n_perm) != 1 || !is.finite(n_perm) || n_perm != round(n_perm) || n_perm < 0 || n_perm > 5000) {
+        showNotification("Permutations must be a whole number between 0 (no test) and 5,000", type = "error")
+        return()
+      }
+      n_perm <- as.integer(n_perm)
       if (length(gene_list) > 2 && n_perm > 0) showNotification("The permutation test is available for two genes only: it is skipped for 3+ genes", type = "warning", duration = 6)
       showModal(modalDialog(title = "Running Co-localization Analysis",
                             p(if (n_perm > 0 && length(gene_list) == 2) sprintf("Analyzing, with %d permutations...", n_perm) else "Analyzing..."),
@@ -2539,7 +2699,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
         results <- analyze_gene_colocalization(
           sp_obj = spatial_obj(),
           gene_list = gene_list,
-          max_distance_um = input$coloc_distance_um,
+          max_distance_um = max_distance,
           spot_size_um = spot_size_um,
           assay = input$coloc_assay,
           bidirectional = isTRUE(input$coloc_bidirectional),
@@ -2908,7 +3068,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Reset the inter-cluster pair filter
   observeEvent(input$reset_cluster_filter, run_safely("reset cluster filter", {
     updateCheckboxInput(session, "inter_cluster_show_all", value = TRUE)
-    updateSelectInput(session, "inter_cluster_pairs_select", selected = NULL)
+    # character(0) clears the selection (selected = NULL means "unchanged" in Shiny, so the old pairs came back)
+    updateSelectInput(session, "inter_cluster_pairs_select", selected = character(0))
   }))
   
   # Co-localization map: tissue image with the spots of the last two-gene analysis coloured by category.
@@ -2976,6 +3137,9 @@ spatial_transcriptomic_server <- function(input, output, session) {
     filename = function() paste0("colocalization_by_cluster_", Sys.Date(), ".png"),
     content = function(file) { ggsave(file, coloc_cluster_bar_plot(), width = 6, height = 8, dpi = 300, bg = "white") }
   )
+  # The download links of the Spatial Visualization sub-tab get their address only once shown: a click right after opening
+  # the sub-tab did nothing
+  for (id in c("download_coloc_bar", "download_coloc_map")) outputOptions(output, id, suspendWhenHidden = FALSE)
   
   # Multi-sheet Excel export of the co-localization results (pair tables only when they fit the row limit)
   output$download_coloc_results <- downloadHandler(
@@ -3015,15 +3179,15 @@ spatial_transcriptomic_server <- function(input, output, session) {
   observe({
     run_safely("Spatially variable genes assay menu", persistent = FALSE, {
       req(spatial_obj())
-      assays <- names(spatial_obj()@assays)
+      assays <- normalized_assay_names(spatial_obj())
       current <- isolate(input$svg_assay)
-      updateSelectInput(session, "svg_assay", choices = assays, selected = if (!is.null(current) && current %in% assays) current else DefaultAssay(spatial_obj()))
+      updateSelectInput(session, "svg_assay", choices = assays, selected = if (!is.null(current) && current %in% assays) current else assays[1])
     })
   })
   
   observeEvent(input$run_svg, {
     run_safely("Spatially variable genes", {
-      req(spatial_obj())
+      if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
       if (!processing_states$normalized) {
         showNotification("Please normalize the data first!", type = "warning")
         return()
@@ -3033,8 +3197,9 @@ spatial_transcriptomic_server <- function(input, output, session) {
       tryCatch({
         res <- find_spatially_variable_genes(spatial_obj(), assay = input$svg_assay %||% DefaultAssay(spatial_obj()),
                                              feature_source = input$svg_feature_source %||% "variable",
-                                             n_features = input$svg_n_features %||% 2000, k = input$svg_k %||% 6,
-                                             min_pct = (input$svg_min_pct %||% 1) / 100, log_function = message)
+                                             n_features = check_number(input$svg_n_features, "Number of genes", 10, 20000, integer = TRUE),
+                                             k = check_number(input$svg_k, "Neighbors (k)", 1, 50, integer = TRUE),
+                                             min_pct = check_number(input$svg_min_pct, "Minimum % of spots", 0, 100) / 100, log_function = message)
         svg_results(res)
         # Parameters kept in the object for the report and reproducibility
         obj <- spatial_obj()
@@ -3072,14 +3237,18 @@ spatial_transcriptomic_server <- function(input, output, session) {
   })
   
   svg_plot_reactive <- reactive({
-    req(spatial_obj(), input$svg_plot_gene)
+    req(spatial_obj(), svg_results(), input$svg_plot_gene)
     obj <- spatial_obj()
     assay <- input$svg_assay %||% DefaultAssay(obj)
     shiny::validate(shiny::need(length(obj@images) > 0, "No tissue image in this object"),
+                    shiny::need(assay %in% names(obj@assays) && tryCatch(any(grepl("^data", SeuratObject::Layers(obj[[assay]]))), error = function(e) TRUE), "Normalize the data first (Normalisation tab)"),
                     shiny::need(assay %in% names(obj@assays) && input$svg_plot_gene %in% rownames(obj[[assay]]), "Gene not found in the selected assay"))
     DefaultAssay(obj) <- assay
     res <- svg_results()
-    moran <- if (!is.null(res) && input$svg_plot_gene %in% res$gene) sprintf(" (Moran's I = %.3f)", res$morans_I[res$gene == input$svg_plot_gene][1]) else ""
+    # Moran's I is shown only for the assay it was computed on (the SCT map showed the I of the Spatial assay); the assay is named
+    res_assay <- attr(res, "params")$assay
+    moran <- if (!is.null(res) && input$svg_plot_gene %in% res$gene && identical(res_assay, assay)) sprintf(" (Moran's I = %.3f, %s)", res$morans_I[res$gene == input$svg_plot_gene][1], assay)
+             else if (!identical(res_assay, assay)) sprintf(" (%s; Moran's I computed on %s)", assay, res_assay %||% "another assay") else ""
     SpatialFeaturePlot(obj, features = input$svg_plot_gene, pt.size.factor = input$svg_pt_size %||% 1.6) +
       ggtitle(paste0(input$svg_plot_gene, moran)) + theme(plot.title = element_text(hjust = 0.5, size = 14))
   })
@@ -3117,9 +3286,11 @@ spatial_transcriptomic_server <- function(input, output, session) {
       updateSelectInput(session, "spatial_marker_cluster",
                         choices = cluster_choices,
                         selected = cluster_choices[1])
+      # The target (first cluster) is not offered as its own comparison: this observer reruns on every object update
+      # without the target changing, and offered every cluster again
       updateSelectInput(session, "spatial_comparison_clusters",
-                        choices = cluster_choices,
-                        selected = NULL)
+                        choices = setdiff(cluster_choices, cluster_choices[1]),
+                        selected = character(0))
     }
   }))
   
@@ -3140,6 +3311,11 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Dynamic title for results
   output$marker_results_title <- renderText({
+    # Title of the result shown: the cluster it was computed for, not the cluster selected now
+    markers <- spatial_marker_results_reactive()
+    if (!is.null(markers) && !is.null(attr(markers, "cellhub_target"))) {
+      return(paste("Markers for", attr(markers, "cellhub_target"), "vs", attr(markers, "cellhub_versus")))
+    }
     if (input$spatial_comparison_type == "one_vs_all") {
       paste("Markers for", input$spatial_marker_cluster, "vs All Other Clusters")
     } else {
@@ -3156,12 +3332,27 @@ spatial_transcriptomic_server <- function(input, output, session) {
   # Find markers for the selected cluster — p-values stored as raw numerics, formatted at render time
   observeEvent(input$run_spatial_markers, run_safely("run spatial markers", {
     message("=== FIND SPATIAL MARKERS STARTED ===")
-    req(spatial_obj())
+    if (!need_object(spatial_obj(), "Load a spatial dataset first (Load Data tab).")) return()
     req(input$spatial_marker_cluster)
     # Comparison clusters are required for one-vs-selected
     if (input$spatial_comparison_type == "one_vs_selected" &&
         (is.null(input$spatial_comparison_clusters) || length(input$spatial_comparison_clusters) == 0)) {
       showNotification("Please select at least one cluster to compare against", type = "warning")
+      return()
+    }
+    # A cluster cannot be compared with itself (FindMarkers failed with "duplicate row.names: <barcodes>")
+    if (input$spatial_comparison_type == "one_vs_selected" && input$spatial_marker_cluster %in% input$spatial_comparison_clusters) {
+      showNotification(paste0("Cluster '", input$spatial_marker_cluster, "' is both the target and a comparison cluster: remove it from the comparison clusters"), type = "error")
+      return()
+    }
+    # Thresholds checked before the run: letters (NA) or a fraction above 1 left no gene and gave "undefined columns selected"
+    logfc <- input$spatial_marker_logfc; min_pct <- input$spatial_marker_min_pct
+    if (!is.numeric(logfc) || length(logfc) != 1 || !is.finite(logfc) || logfc < 0) {
+      showNotification("Min Log2 Fold Change must be a number of 0 or more", type = "error")
+      return()
+    }
+    if (!is.numeric(min_pct) || length(min_pct) != 1 || !is.finite(min_pct) || min_pct < 0 || min_pct > 1) {
+      showNotification("Min % Spots Expressing must be a fraction between 0 and 1", type = "error")
       return()
     }
     tryCatch({
@@ -3192,13 +3383,22 @@ spatial_transcriptomic_server <- function(input, output, session) {
       ))
       # Identities = active cluster column
       Idents(obj) <- cluster_col
+      # The "No features pass ..." warning of FindMarkers is replaced by the notification below
+      quiet_markers <- function(expr) withCallingHandlers(expr, warning = function(w) if (grepl("No features pass", conditionMessage(w))) invokeRestart("muffleWarning"))
       if (comparison_type == "one_vs_all") {
-        markers <- FindMarkers(obj, ident.1 = selected_cluster, logfc.threshold = input$spatial_marker_logfc,
-                               min.pct = input$spatial_marker_min_pct, only.pos = input$spatial_marker_only_pos, verbose = FALSE)
+        markers <- quiet_markers(FindMarkers(obj, ident.1 = selected_cluster, logfc.threshold = logfc,
+                                             min.pct = min_pct, only.pos = input$spatial_marker_only_pos, verbose = FALSE))
       } else {
-        markers <- FindMarkers(obj, ident.1 = selected_cluster, ident.2 = input$spatial_comparison_clusters,
-                               logfc.threshold = input$spatial_marker_logfc, min.pct = input$spatial_marker_min_pct,
-                               only.pos = input$spatial_marker_only_pos, verbose = FALSE)
+        markers <- quiet_markers(FindMarkers(obj, ident.1 = selected_cluster, ident.2 = input$spatial_comparison_clusters,
+                                             logfc.threshold = logfc, min.pct = min_pct,
+                                             only.pos = input$spatial_marker_only_pos, verbose = FALSE))
+      }
+      # No gene passing the thresholds: FindMarkers returns a data frame without columns
+      if (nrow(markers) == 0) {
+        spatial_marker_results_reactive(NULL)
+        removeModal()
+        showNotification("No marker gene passes these thresholds: lower the log2 fold change or the minimum fraction of spots", type = "warning", duration = 8)
+        return()
       }
       markers$gene <- rownames(markers)
       markers <- markers[, c("gene", "p_val", "avg_log2FC", "pct.1", "pct.2", "p_val_adj")]
@@ -3208,11 +3408,16 @@ spatial_transcriptomic_server <- function(input, output, session) {
       markers$avg_log2FC <- round(markers$avg_log2FC, 3)
       markers$pct.1 <- round(markers$pct.1, 3)
       markers$pct.2 <- round(markers$pct.2, 3)
+      # Target and comparison stored with the result: title, caption and file name followed the selector changed afterwards
+      attr(markers, "cellhub_target") <- selected_cluster
+      attr(markers, "cellhub_versus") <- if (comparison_type == "one_vs_all") "All Other Clusters" else paste(input$spatial_comparison_clusters, collapse = ", ")
       spatial_marker_results_reactive(markers)
       message(paste("Found", nrow(markers), "marker genes"))
       removeModal()
       message("=== FIND SPATIAL MARKERS COMPLETED ===")
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       message(paste("=== FIND SPATIAL MARKERS ERROR ===", e$message))
       removeModal()
       showNotification(paste("Error finding markers:", conditionMessage(e)[1]), type = "error")
@@ -3233,7 +3438,7 @@ spatial_transcriptomic_server <- function(input, output, session) {
       options = list(pageLength = 25, scrollX = TRUE, dom = 'Bfrtip', buttons = c('copy', 'csv', 'excel'),
                      columnDefs = list(list(className = 'dt-center', targets = 1:5))),
       rownames = FALSE,
-      caption = paste("Marker genes for cluster", input$spatial_marker_cluster)
+      caption = paste("Marker genes for cluster", attr(markers, "cellhub_target") %||% input$spatial_marker_cluster)
     ) %>%
       formatStyle('avg_log2FC',
                   backgroundColor = styleInterval(c(0.5, 1), c('white', 'lightblue', 'darkblue')),
@@ -3243,10 +3448,8 @@ spatial_transcriptomic_server <- function(input, output, session) {
   
   # Marker results download (raw numeric values)
   output$download_spatial_markers <- downloadHandler(
-    filename = function() {
-      cluster_name <- gsub(" ", "_", input$spatial_marker_cluster)
-      paste0("markers_cluster_", cluster_name, "_", Sys.Date(), ".csv")
-    },
+    # Cluster names typed by the user (spaces, accents, "/") are cleaned by generateFileName
+    filename = function() generateFileName("markers_cluster", attr(spatial_marker_results_reactive(), "cellhub_target") %||% input$spatial_marker_cluster, "csv"),
     content = function(file) {
       markers <- spatial_marker_results_reactive()
       if (!is.null(markers)) {

@@ -1,6 +1,6 @@
 # Cell-Hub tutorial
 
-This tutorial goes through every module of Cell-Hub 2.0.0 with public demonstration data, from loading the files to exporting figures and tables. Allow about one hour and a half for the whole tutorial; each section can also be followed on its own. Names in **bold** are the menus, tabs, buttons and fields exactly as they appear in the application.
+This tutorial goes through every module of Cell-Hub 2.0.15 with public demonstration data, from loading the files to exporting figures and tables. Allow about one hour and a half for the whole tutorial; each section can also be followed on its own. Names in **bold** are the menus, tabs, buttons and fields exactly as they appear in the application.
 
 Screenshots: [to add from the final image; one per step marked 📷].
 
@@ -17,8 +17,8 @@ Cell-Hub runs in Docker, so nothing else needs to be installed.
 3. In a terminal:
 
 ```
-docker pull gaspardmacaux/cell-hub:2.0.0
-docker run -p 3838:3838 gaspardmacaux/cell-hub:2.0.0
+docker pull gaspardmacaux/cell-hub:2.0.15
+docker run -p 3838:3838 gaspardmacaux/cell-hub:2.0.15
 ```
 
 4. Open http://localhost:3838 in a web browser. The data stay on your computer: nothing is uploaded to a server.
@@ -87,7 +87,7 @@ Objects analysed before go in the **Load Processed Data** card (**Select process
 1. Click **Feature Scatter Plots** to see the number of genes per cell and the mitochondrial percentage.
 2. Set the thresholds with the sliders (**Unique genes detected in each cell**, **Maximum value for mitochondrial genome**). For blood cells: 200 to 6,000 genes and mitochondrial reads below 20 %. The default values are set for single-nucleus data and would remove most PBMC cells.
 3. Click **Apply QC Filters**. The QC plot is updated, and the thresholds applied are recorded for the report.
-4. Set the **Number of Variable Features** (2,000 by default) and the **Normalization Method**: LogNormalize (default), SCTransform (regularized negative binomial regression), CLR (centered log-ratio) or RC (relative counts). Click **Normalize Data**.
+4. Set the **Number of Variable Features** (2,000 by default) and the **Normalization Method**: LogNormalize (default), SCTransform (regularized negative binomial regression) or CLR (centered log-ratio). Click **Normalize Data**.
 
 ### 1.3 Dimensional reduction
 
@@ -287,13 +287,13 @@ To follow a list of genes, for example 20 to 50 differentially expressed genes:
 
 1. **Create Objects**: choose the column that defines the groups (**Column 1**, the cell types), optionally a second and third column (for example condition), optionally **Keep Only Specific Groups** or **Filter by Additional Metadata**, give an **Object name**, then click **Create & Analyze**. One CellChat object is created per condition when a condition column is chosen.
 2. **Save Analysis** saves the CellChat object.
-3. **Bubble plot**: **Select CellChat object**, **Source cell types**, **Target cell types**, **Threshold**, options (**Flip axes**, **Exclude intra-group**) and, optionally, a **Gene list**. Click **Generate Plot**. **Download Table** exports the significant interactions.
+3. **Bubble plot**: **Select CellChat object**, **Source cell types**, **Target cell types**, **P-value cutoff**, options (**Flip axes**, **Exclude intra-group**) and, optionally, a **Gene list**. Click **Generate Plot**. **Download Table** exports the significant interactions.
 
 📷 Bubble plot.
 
 ### 3.4 Circle Plot
 
-- Choose the object, sender and receiver groups, **Max p-value**, **Top interactions** (by probability) and, optionally, a **Gene list**, then click **Generate Plot** for the chord diagram of ligand–receptor pairs.
+- Choose the object, sender and receiver groups, **P-value cutoff**, **Top interactions** (by probability) and, optionally, a **Gene list**, then click **Generate Plot** for the chord diagram of ligand–receptor pairs.
 - The comparison panel (**Load LR pairs**, then **Generate**) compares two conditions.
 
 ---

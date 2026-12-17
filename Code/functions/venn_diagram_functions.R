@@ -166,71 +166,47 @@ filterGeneList <- function(table_storage, table_name, significant_only, log_fc_t
   return(rownames(gene_table)[which(keep)])
 }
 
+# Set label of a Venn diagram wrapped on several lines: stored table descriptions run to 100 characters and more,
+# and two of them on one line overprinted each other and ran past the image borders
+wrapVennLabel <- function(label, width = 32, max_lines = 4) {
+  # Line breaks preferred at the " | " separators of the descriptions, then at spaces; very long words are cut
+  parts <- unlist(strsplit(as.character(label), " | ", fixed = TRUE))
+  lines <- unlist(lapply(parts, function(p) {
+    wrapped <- strwrap(p, width = width)
+    unlist(lapply(wrapped, function(w) if (nchar(w) > width) substring(w, seq(1, nchar(w), width), pmin(seq(1, nchar(w), width) + width - 1, nchar(w))) else w))
+  }))
+  if (length(lines) > max_lines) lines <- c(lines[seq_len(max_lines - 1)], paste0(substr(lines[max_lines], 1, width - 3), "..."))
+  return(paste(lines, collapse = "\n"))
+}
+
 generateVennDiagram <- function(gene_lists, list_names, colors = c("#FF6B6B", "#4ECDC4", "#45B7D1")) {
-  # Generate Venn diagram object
+  # Generate Venn diagram object; set labels are wrapped and placed so that each stays inside the image
+  # (labels above a circle are bottom-justified and labels below are top-justified, so extra lines grow away from the circles)
   n_sets <- length(list_names)
-  
+  if (!n_sets %in% c(2, 3)) stop("Venn diagrams support only 2 or 3 sets")
+  x <- setNames(lapply(seq_len(n_sets), function(i) gene_lists[[i]]), LETTERS[seq_len(n_sets)])
   if (n_sets == 2) {
-    # For 2-set Venn diagram
-    venn_obj <- venn.diagram(
-      x = list(
-        A = gene_lists[[1]],
-        B = gene_lists[[2]]
-      ),
-      category.names = list_names,
-      filename = NULL,
-      output = TRUE,
-      lwd = 2,
-      lty = 'blank',
-      fill = colors[1:2],
-      alpha = 0.5,
-      cex = 2,
-      fontfamily = "sans",
-      cat.cex = 1.5,
-      cat.fontfamily = "sans",
-      cat.default.pos = "outer",
-      cat.dist = 0.05,
-      cat.pos = c(-20, 20),
-      euler.d = FALSE,
-      scaled = FALSE
-    )
-  } else if (n_sets == 3) {
-    # For 3-set Venn diagram
-    venn_obj <- venn.diagram(
-      x = list(
-        A = gene_lists[[1]],
-        B = gene_lists[[2]],
-        C = gene_lists[[3]]
-      ),
-      category.names = list_names,
-      filename = NULL,
-      output = TRUE,
-      lwd = 2,
-      lty = 'blank',
-      fill = colors[1:3],
-      alpha = 0.5,
-      cex = 1.5,
-      fontfamily = "sans",
-      cat.cex = 1.2,
-      cat.fontfamily = "sans",
-      cat.default.pos = "outer",
-      euler.d = FALSE,
-      scaled = FALSE
-    )
+    # One label above the first circle and one below the second: long labels no longer share a line
+    venn_obj <- venn.diagram(x = x, category.names = vapply(list_names, wrapVennLabel, character(1), width = 34), filename = NULL,
+                             output = TRUE, lwd = 2, lty = "blank", fill = colors[1:2], alpha = 0.5, cex = 2, fontfamily = "sans",
+                             cat.cex = 1.1, cat.fontfamily = "sans", cat.default.pos = "outer", cat.pos = c(0, 180),
+                             cat.dist = c(0.03, 0.03), cat.just = list(c(0.5, 0), c(0.5, 1)), margin = 0.12, euler.d = FALSE, scaled = FALSE)
   } else {
-    stop("Venn diagrams support only 2 or 3 sets")
+    # Labels of A and B sit above their circles and C below; narrower wrapping keeps A and B apart
+    venn_obj <- venn.diagram(x = x, category.names = vapply(list_names, wrapVennLabel, character(1), width = 24), filename = NULL,
+                             output = TRUE, lwd = 2, lty = "blank", fill = colors[1:3], alpha = 0.5, cex = 1.5, fontfamily = "sans",
+                             cat.cex = 1, cat.fontfamily = "sans", cat.default.pos = "outer", cat.pos = c(-25, 25, 180),
+                             cat.dist = c(0.03, 0.03, 0.03), cat.just = list(c(0.5, 0), c(0.5, 0), c(0.5, 1)), margin = 0.2, euler.d = FALSE, scaled = FALSE)
   }
-  
   return(venn_obj)
 }
 
 updateVennSelectInputs <- function(session, table_storage, input_ids) {
-  # Update Venn diagram select inputs with available tables
-  if (length(table_storage) > 0) {
-    table_choices <- c("None" = "", names(table_storage))
-    for (input_id in input_ids) {
-      updateSelectInput(session, input_id, choices = table_choices)
-    }
+  # Update Venn diagram select inputs with available tables; an empty storage empties them too (after deleting every
+  # table or loading another dataset, the deleted tables were still offered)
+  table_choices <- c("None" = "", names(table_storage))
+  for (input_id in input_ids) {
+    updateSelectInput(session, input_id, choices = table_choices)
   }
 }
 

@@ -47,7 +47,7 @@ generateVolcanoPlot <- function(deg_results, log2fc_threshold = 0.5, pval_thresh
           panel.border = element_rect(color = "black", fill = NA, linewidth = 1))
   if (any(plot_data$label != "")) {
     p <- p + ggrepel::geom_text_repel(data = plot_data[plot_data$label != "", ], aes(label = label), size = 3, box.padding = 0.5,
-                                      point.padding = 0.3, max.overlaps = 20, color = "black")
+                                      point.padding = 0.3, max.overlaps = 20, color = "black", seed = 42)
   }
   return(p)
 }

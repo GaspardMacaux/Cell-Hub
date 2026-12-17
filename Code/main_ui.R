@@ -485,7 +485,7 @@ ui <- dashboardPage(
             
             div(
               style = "display: inline-block; width: 80%;",
-              sliderInput("nFeature_range", "Unique genes detected in each cell", min = 0, max = 8000, value = c(200, 3500))
+              sliderInput("nFeature_range", "Unique genes detected in each cell", min = 0, max = 15000, value = c(200, 3500))
             ),
             div(
               style = "display: inline-block; width: 18%;",
@@ -517,8 +517,7 @@ ui <- dashboardPage(
                         "Normalization Method:", 
                         choices = c("LogNormalize (standard)" = "LogNormalize", 
                                     "SCTransform (recommended)" = "SCTransform",
-                                    "CLR (centered log-ratio)" = "CLR", 
-                                    "RC (relative counts)" = "RC"),
+                                    "CLR (centered log-ratio)" = "CLR"),
                         selected = "LogNormalize"),
             tags$br(),
             actionButton("normalize_data", "Normalize Data", class = "btn-gradient-green btn-full-width")
@@ -856,7 +855,7 @@ ui <- dashboardPage(
                    tags$div(
                      style = "background-color: white; padding: 15px; border-radius: 6px; border-left: 4px solid #11998e;",
                      tags$label("Number of PCs:", style = "font-weight: bold; color: #495057;"),
-                     numericInput("pc_use", NULL, value = 10, min = 1, max = 50),
+                     numericInput("pc_use", NULL, value = 10, min = 2, max = 50),
                      tags$p(icon("info-circle"), " Principal components to use", style = "font-size: 11px; color: #6c757d; margin: 5px 0 0 0;")
                    )
             ),
@@ -1380,7 +1379,7 @@ ui <- dashboardPage(
                 tags$hr(),
                 tabsetPanel(
                   tabPanel("Results Table", DTOutput("gene_coexpression_table_single")),
-                  tabPanel("Visualization", plotOutput("gene_coexpression_plot_single", height = "500px"))
+                  tabPanel("Visualization", plotOutput("gene_coexpression_plot_single", height = "600px"))
                 )
               ),
               tabPanel(
@@ -1553,7 +1552,7 @@ ui <- dashboardPage(
                                    "Transfer the labels", style = "color: #11998e; margin-top: 0; margin-bottom: 15px; font-weight: bold;"),
                            numericInput("transfer_min_score_single", "Min. prediction score per cell (0-1):", value = 0.5, min = 0, max = 1, step = 0.05),
                            tags$p(icon("circle-question"), " Each cell gets the reference label with the highest score (0-1). Cells below this value are marked 'Unassigned'. Higher = stricter; lower it (e.g. 0.3) if many cells end up unassigned with a reference that has many close subtypes. Re-run after changing it.", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
-                           numericInput("transfer_max_cells_single", "Max. reference cells per label (0 = all):", value = 500, min = 0, max = 10000, step = 100),
+                           numericInput("transfer_max_cells_single", "Max. reference cells per label (0 = all, otherwise 50 to 10,000):", value = 500, min = 0, max = 10000, step = 100),
                            tags$p(icon("circle-question"), " Each reference cell type is randomly reduced to this number of cells (seed 42): faster, and abundant types do not outweigh rare ones. 0 keeps every cell (slower, more memory).", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
                            numericInput("transfer_dims_single", "PCA dimensions:", value = 30, min = 5, max = 100, step = 5),
                            tags$p(icon("circle-question"), " Number of principal components used to match your cells to the reference. 30 suits most data; 40-50 for references with many fine subtypes.", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
@@ -1952,9 +1951,9 @@ ui <- dashboardPage(
             column(4,
                    checkboxGroupInput("enrichment_methods_single", "Methods:", choices = c("Over-representation (ORA)" = "ORA", "Gene set enrichment (GSEA)" = "GSEA"), selected = c("ORA", "GSEA")),
                    selectInput("enrichment_direction_single", "ORA genes:", choices = c("Up and down (tested separately)" = "both", "Up-regulated in group 1" = "up", "Down-regulated in group 1" = "down"), selected = "both"),
-                   fluidRow(column(6, numericInput("enrichment_ora_max_p_adj_single", "Adjusted p-value threshold:", value = 0.05, min = 0, max = 1, step = 0.01)),
+                   fluidRow(column(6, numericInput("enrichment_ora_max_p_adj_single", "Adjusted p-value threshold:", value = 0.05, min = 1e-10, max = 1, step = 0.01)),
                             column(6, numericInput("enrichment_ora_min_log2fc_single", "Log2FC threshold:", value = 0.25, min = 0, step = 0.05))),
-                   numericInput("enrichment_show_max_p_adj_single", "Show terms with adjusted p-value below:", value = 0.05, min = 0, max = 1, step = 0.01),
+                   numericInput("enrichment_show_max_p_adj_single", "Show terms with adjusted p-value below:", value = 0.05, min = 1e-10, max = 1, step = 0.01),
                    checkboxInput("enrichment_show_all_single", "Tables: also show non-significant terms", value = FALSE)
             )
           ),
@@ -2248,7 +2247,7 @@ ui <- dashboardPage(
                                selected = "up")
             ),
             column(4,
-                   numericInput("p_val_threshold_venn_single", "p-value threshold:", value = 0.05, min = 0, max = 1, step = 0.01)
+                   numericInput("p_val_threshold_venn_single", "p-value threshold:", value = 0.05, min = 1e-10, max = 1, step = 0.01)
             ),
             column(4,
                    checkboxInput("use_adjusted_p_venn_single", "Use adjusted p-values", value = TRUE),
@@ -2305,7 +2304,7 @@ ui <- dashboardPage(
             ),
             column(4,
                    numericInput("volcano_pval_threshold_single", "Adjusted p-value threshold:", 
-                                value = 0.05, min = 0, max = 1, step = 0.01),
+                                value = 0.05, min = 1e-10, max = 1, step = 0.01),
                    numericInput("volcano_label_genes_single", "Number of genes to label:", 
                                 value = 10, min = 0, max = 50, step = 1)
             ),
@@ -2440,7 +2439,7 @@ ui <- dashboardPage(
             downloadButton("download_subset_seurat", "Save Subset as RDS", class = "btn-white-violet", style = "padding: 10px 30px; font-size: 16px;")
           )
         )
-
+        
       ),
       ############################## Single/Session ##############################
       tabItem(
@@ -2743,9 +2742,9 @@ ui <- dashboardPage(
             )
           )
         ),
-      # Demonstration data instructions (PBMC v3 + v2: a technical batch to compare the integration methods)
-      example_data_box("multiple")),
-    
+        # Demonstration data instructions (PBMC v3 + v2: a technical batch to compare the integration methods)
+        example_data_box("multiple")),
+      
       
       ############################## Multiple/Metadata Management ##############################
       tabItem(
@@ -2835,7 +2834,13 @@ ui <- dashboardPage(
               icon("columns"), " Existing Metadata Columns",
               style = "color: #495057; margin-bottom: 10px; font-weight: bold;"
             ),
-            uiOutput("existing_metadata_display")
+            uiOutput("existing_metadata_display"),
+            tags$hr(style = "margin: 20px 0;"),
+            tags$h5(
+              icon("trash"), " Remove Metadata Columns",
+              style = "color: #495057; margin-bottom: 10px; font-weight: bold;"
+            ),
+            uiOutput("remove_metadata_selector")
           ),
           
           # Metadata creation interface
@@ -3797,7 +3802,7 @@ ui <- dashboardPage(
                                    "Transfer the labels", style = "color: #11998e; margin-top: 0; margin-bottom: 15px; font-weight: bold;"),
                            numericInput("transfer_min_score_merge", "Min. prediction score per cell (0-1):", value = 0.5, min = 0, max = 1, step = 0.05),
                            tags$p(icon("circle-question"), " Each cell gets the reference label with the highest score (0-1). Cells below this value are marked 'Unassigned'. Higher = stricter; lower it (e.g. 0.3) if many cells end up unassigned with a reference that has many close subtypes. Re-run after changing it.", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
-                           numericInput("transfer_max_cells_merge", "Max. reference cells per label (0 = all):", value = 500, min = 0, max = 10000, step = 100),
+                           numericInput("transfer_max_cells_merge", "Max. reference cells per label (0 = all, otherwise 50 to 10,000):", value = 500, min = 0, max = 10000, step = 100),
                            tags$p(icon("circle-question"), " Each reference cell type is randomly reduced to this number of cells (seed 42): faster, and abundant types do not outweigh rare ones. 0 keeps every cell (slower, more memory).", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
                            numericInput("transfer_dims_merge", "PCA dimensions:", value = 30, min = 5, max = 100, step = 5),
                            tags$p(icon("circle-question"), " Number of principal components used to match your cells to the reference. 30 suits most data; 40-50 for references with many fine subtypes.", style = "font-size: 11px; color: #6c757d; margin: -10px 0 12px 0; line-height: 1.4;"),
@@ -4007,7 +4012,8 @@ ui <- dashboardPage(
                    checkboxInput("bold_labels_merge", "Bold labels", value = FALSE),
                    checkboxInput("show_labels_merge", "Show labels", value = TRUE),
                    checkboxInput("dark_mode_filtered_umap", "Dark mode", value = FALSE),
-                   selectInput("filtered_umap_col_merge", label = "Color by:", choices = NULL)
+                   selectInput("filtered_umap_col_merge", label = "Color by:", choices = NULL),
+                   checkboxInput("filtered_umap_legend_merge", "Legend beside the plot (instead of names on the clusters)", value = FALSE)
                    
             ),
             column(width = 4,
@@ -4329,9 +4335,9 @@ ui <- dashboardPage(
             column(4,
                    checkboxGroupInput("enrichment_methods_merge", "Methods:", choices = c("Over-representation (ORA)" = "ORA", "Gene set enrichment (GSEA)" = "GSEA"), selected = c("ORA", "GSEA")),
                    selectInput("enrichment_direction_merge", "ORA genes:", choices = c("Up and down (tested separately)" = "both", "Up-regulated in group 1" = "up", "Down-regulated in group 1" = "down"), selected = "both"),
-                   fluidRow(column(6, numericInput("enrichment_ora_max_p_adj_merge", "Adjusted p-value threshold:", value = 0.05, min = 0, max = 1, step = 0.01)),
+                   fluidRow(column(6, numericInput("enrichment_ora_max_p_adj_merge", "Adjusted p-value threshold:", value = 0.05, min = 1e-10, max = 1, step = 0.01)),
                             column(6, numericInput("enrichment_ora_min_log2fc_merge", "Log2FC threshold:", value = 0.25, min = 0, step = 0.05))),
-                   numericInput("enrichment_show_max_p_adj_merge", "Show terms with adjusted p-value below:", value = 0.05, min = 0, max = 1, step = 0.01),
+                   numericInput("enrichment_show_max_p_adj_merge", "Show terms with adjusted p-value below:", value = 0.05, min = 1e-10, max = 1, step = 0.01),
                    checkboxInput("enrichment_show_all_merge", "Tables: also show non-significant terms", value = FALSE)
             )
           ),
@@ -4638,7 +4644,7 @@ ui <- dashboardPage(
                                selected = "up")
             ),
             column(4,
-                   numericInput("p_val_threshold_venn", "p-value threshold:", value = 0.05, min = 0, max = 1, step = 0.01)
+                   numericInput("p_val_threshold_venn", "p-value threshold:", value = 0.05, min = 1e-10, max = 1, step = 0.01)
             ),
             column(4,
                    checkboxInput("use_adjusted_p_venn", "Use adjusted p-values", value = TRUE),
@@ -4695,7 +4701,7 @@ ui <- dashboardPage(
             ),
             column(4,
                    numericInput("volcano_pval_threshold_merge", "Adjusted p-value threshold:", 
-                                value = 0.05, min = 0, max = 1, step = 0.01),
+                                value = 0.05, min = 1e-10, max = 1, step = 0.01),
                    numericInput("volcano_label_genes_merge", "Number of genes to label:", 
                                 value = 10, min = 0, max = 50, step = 1)
             ),
@@ -5250,9 +5256,9 @@ ui <- dashboardPage(
                          tags$h6("Filter by Additional Metadata", style = "color: white; margin-top: 0; font-size: 13px;"),
                          tags$p("Apply filters on other columns", 
                                 style = "font-size: 11px; color: rgba(255,255,255,0.7); margin-bottom: 8px;"),
-                         selectInput("condition_filter_column", 
-                                     "Filter column:", 
-                                     choices = NULL),
+                         # allowEmptyOption keeps "None" offered once a column is chosen (the filter could not be removed)
+                         selectizeInput("condition_filter_column", "Filter column:", choices = c("None" = ""), selected = "",
+                                        options = list(allowEmptyOption = TRUE)),
                          uiOutput("condition_values_ui")
                        )
                 )
@@ -5306,7 +5312,7 @@ ui <- dashboardPage(
           ),
           
           fluidRow(
-            column(3, numericInput("threshold_cellchat", "Threshold:", value = 0.05, min = 0, max = 1, step = 0.01)),
+            column(3, numericInput("threshold_cellchat", "P-value cutoff (p <):", value = 0.05, min = 1e-10, max = 1, step = 0.01)),
             column(3, selectizeInput("targets_use_cellchat", "Target cell types:", choices = NULL, multiple = TRUE, 
                                      options = list(maxItems = NULL, plugins = list('remove_button'), placeholder = 'Select targets'))),
             column(2, numericInput("plot_height", "Height (px):", value = 1500, min = 400, max = 3000, step = 100)),
@@ -5396,8 +5402,8 @@ ui <- dashboardPage(
             ),
             column(3,
                    tags$h5("Plot Parameters", style = "color: white; font-weight: bold;"),
-                   numericInput("prob_threshold_chord", "Max p-value:", 
-                                value = 0.05, min = 0, max = 1, step = 0.01),
+                   numericInput("prob_threshold_chord", "P-value cutoff (p <):", 
+                                value = 0.05, min = 1e-10, max = 1, step = 0.01),
                    numericInput("chord_top_n", "Top interactions (by probability, 0 = all):",
                                 value = 30, min = 0, step = 5),
                    sliderInput("chord_label_size", "Label size:", 
@@ -5494,8 +5500,8 @@ ui <- dashboardPage(
                    tags$h5("LR Pairs", style = "color: white; font-weight: bold;"),
                    fluidRow(
                      column(6,
-                            numericInput("split_chord_threshold", "Min probability:",
-                                         value = 0.05, min = 0, max = 1, step = 0.01)
+                            numericInput("split_chord_threshold", "P-value cutoff (p <):",
+                                         value = 0.05, min = 1e-10, max = 1, step = 0.01)
                      ),
                      column(6,
                             tags$br(),
@@ -5808,7 +5814,7 @@ ui <- dashboardPage(
                    uiOutput("section_assignment_ui"),
                    actionButton("apply_sections", tagList(icon("check"), " Apply names, samples and conditions"), class = "btn-gradient-violet", style = "margin-top: 10px;"),
                    actionButton("remove_checked_sections", tagList(icon("trash"), " Remove ticked sections"), class = "btn-gradient-violet", style = "margin-top: 10px; margin-left: 10px;")
-                   )
+                 )
           ),
           column(4,
                  tags$div(
@@ -6454,6 +6460,8 @@ ui <- dashboardPage(
                      actionButton("show_spatial_dotplot",
                                   tagList(icon("braille"), " Generate Dot Plot"),
                                   class = "btn-white-magenta btn-full-width"),
+                     # Format of this download (it followed the selector of the Annotation tab)
+                     selectInput("spatial_dotplot_format", "Download format:", choices = c("PNG" = "png", "PDF" = "pdf", "SVG" = "svg", "JPEG" = "jpeg", "TIFF" = "tiff"), selected = "png"),
                      downloadButton("download_spatial_dotplot", "Download Dot Plot",
                                     class = "btn-white-magenta btn-full-width")
                    )
@@ -6490,7 +6498,7 @@ ui <- dashboardPage(
                      tags$div(
                        tags$label("Image Size:", class = "spatial-parameter-label"),
                        sliderInput("spatial_image_size", NULL,
-                                   min = 0.5, max = 2, value = 1, step = 0.1),
+                                   min = 0.5, max = 5, value = 1, step = 0.1),
                        tags$p(class = "spatial-input-info",
                               icon("info-circle"), " Scale tissue image")
                      ),
@@ -6515,6 +6523,8 @@ ui <- dashboardPage(
                      actionButton("show_spatial_features",
                                   tagList(icon("images"), " Generate Plots"),
                                   class = "btn-white-cyan btn-full-width"),
+                     # Format of this download (it followed the selector of the Annotation tab)
+                     selectInput("spatial_features_format", "Download format:", choices = c("PNG" = "png", "PDF" = "pdf", "SVG" = "svg", "JPEG" = "jpeg", "TIFF" = "tiff"), selected = "png"),
                      downloadButton("download_spatial_features", "Download",
                                     class = "btn-white-cyan btn-full-width")
                    )
@@ -6572,6 +6582,8 @@ ui <- dashboardPage(
                      actionButton("show_spatial_violin",
                                   tagList(icon("chart-area"), " Generate Violin Plot"),
                                   class = "btn-white-magenta btn-full-width"),
+                     # Format of this download (it followed the selector of the Annotation tab)
+                     selectInput("spatial_violin_format", "Download format:", choices = c("PNG" = "png", "PDF" = "pdf", "SVG" = "svg", "JPEG" = "jpeg", "TIFF" = "tiff"), selected = "png"),
                      downloadButton("download_spatial_violin", "Download",
                                     class = "btn-white-magenta btn-full-width")
                    )

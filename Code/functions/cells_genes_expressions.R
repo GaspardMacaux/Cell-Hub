@@ -10,6 +10,13 @@ mutate <- dplyr::mutate
 case_when <- dplyr::case_when
 
 # Clean gene names for HTML display
+# Clickable gene names of the DE tables; character(0) for an empty table
+gene_link_html <- function(genes) {
+  if (length(genes) == 0) return(character(0))
+  cleaned <- clean_gene_names_for_html(genes)
+  return(paste0('<a href="#" class="gene-name" data-gene="', cleaned, '">', cleaned, '</a>'))
+}
+
 clean_gene_names_for_html <- function(genes) {
   # Clean gene names for HTML display
   cleaned <- gsub("[^a-zA-Z0-9_.-]", "_", genes)
@@ -238,6 +245,10 @@ build_de_datatable <- function(df, pvalue_cols = c("P-value", "Adj. P-value"), o
   if (!is.null(order_col) && order_col %in% colnames(df)) opts$order <- list(list(match(order_col, colnames(df)) - 1, order_dir))
   dt <- DT::datatable(df, escape = FALSE, filter = "top", rownames = FALSE, class = "cell-border stripe", options = opts)
   if (length(pvalue_cols) > 0) dt <- DT::formatSignif(dt, columns = pvalue_cols, digits = 3)
+  # Other numeric columns (log2 fold change, detection fractions) are shown with 3 decimals: tables storing raw values showed
+  # 14-16 decimals; sorting and filtering still use the full values
+  round_cols <- colnames(df)[vapply(df, is.numeric, logical(1)) & !colnames(df) %in% pvalue_cols]
+  if (length(round_cols) > 0) dt <- DT::formatRound(dt, columns = round_cols, digits = 3)
   dt
 }
 
@@ -590,9 +601,12 @@ create_cluster_composition_table <- function(seurat_obj, is_integrated = FALSE,
     cluster_stats$Percent_of_Group <- round(
       (cluster_stats$Cell_Count / cluster_stats$Total_in_Group) * 100, 1
     )
-    colnames(cluster_stats)[colnames(cluster_stats) == "grouping"]        <- metadata_column
-    colnames(cluster_stats)[colnames(cluster_stats) == "Total_in_Group"]  <- paste0("Total_in_", metadata_column)
-    colnames(cluster_stats)[colnames(cluster_stats) == "Percent_of_Group"] <- paste0("Percent_of_", metadata_column)
+    # A metadata column named like a column of the table (cluster, Cell_Count...) gave two columns called cluster: the cluster
+    # names were replaced by the group in the table and the CSV
+    meta_name <- if (metadata_column %in% c("cluster", "Cell_Count", "Percent_of_Total", "Mean_Genes", "Median_Genes", "Mean_UMI", "Median_UMI", "Mean_MT_Percent")) paste0(metadata_column, "_metadata") else metadata_column
+    colnames(cluster_stats)[colnames(cluster_stats) == "grouping"]        <- meta_name
+    colnames(cluster_stats)[colnames(cluster_stats) == "Total_in_Group"]  <- paste0("Total_in_", meta_name)
+    colnames(cluster_stats)[colnames(cluster_stats) == "Percent_of_Group"] <- paste0("Percent_of_", meta_name)
   } else {
     cluster_stats <- cluster_data %>%
       group_by(cluster) %>%
@@ -616,8 +630,8 @@ create_cluster_composition_table <- function(seurat_obj, is_integrated = FALSE,
   )
   # Reorder columns based on dataset type
   if (is_integrated) {
-    base_cols <- c("cluster", metadata_column, "Cell_Count", "Percent_of_Total")
-    percent_col <- paste0("Percent_of_", metadata_column)
+    base_cols <- c("cluster", meta_name, "Cell_Count", "Percent_of_Total")
+    percent_col <- paste0("Percent_of_", meta_name)
     stat_cols <- c("Size_Bar", "Mean_Genes", "Median_Genes", "Mean_UMI", "Median_UMI", "Mean_MT_Percent", "Quality_Summary")
     cluster_stats <- cluster_stats[, c(base_cols, percent_col, stat_cols)]
   } else {
@@ -998,6 +1012,9 @@ find_exclusive_biomarkers <- function(seurat_obj, target_cluster, min_pct_target
                                       detection_threshold = 0, min_mean_expr_target = 0.5, statistical_test = "wilcox",
                                       max_pvalue = 0.05, pvalue_adjustment = "BH", assay_name = "RNA", top_n = NULL,
                                       prefilter_min_pct = 10, verbose = TRUE) {
+  # Lazy arguments forced first: a value checked by the caller (num_in) and failing inside Matrix::rowSums() was wrapped in
+  # "error in evaluating the argument 'x' in selecting a method for function 'rowSums'"
+  force(min_pct_target); force(max_pct_other); force(min_log2fc); force(detection_threshold); force(min_mean_expr_target); force(max_pvalue)
   current_idents <- as.character(Idents(seurat_obj))
   target_cluster <- as.character(target_cluster)
   missing_clusters <- setdiff(target_cluster, unique(current_idents))
@@ -1280,8 +1297,11 @@ run_pseudobulk_de <- function(seurat_obj, condition, sample_col, assay = "RNA", 
 }
 
 # Post-test display filters: BH is computed on all tested genes, then the user thresholds are applied
-filter_pseudobulk_results <- function(res, logfc_threshold = 0, min_pct = 0, max_p = 0.05) {
-  keep <- abs(res$avg_log2FC) >= logfc_threshold & pmax(res$pct.1, res$pct.2) >= min_pct & res$p_val < max_p
+# Only the effect-size filters are applied, as for the cell-level Wilcoxon table: every tested gene is kept whatever its p-value
+# (a raw p < 0.05 cut kept genes with adj. p up to 1 and dropped the others from volcano plots and Venn diagrams);
+# significance is read from p_val_adj by the display filter and the Venn thresholds. Genes without a p-value (DESeq2 outliers) are left out
+filter_pseudobulk_results <- function(res, logfc_threshold = 0, min_pct = 0) {
+  keep <- !is.na(res$p_val) & !is.na(res$avg_log2FC) & abs(res$avg_log2FC) >= logfc_threshold & pmax(res$pct.1, res$pct.2) >= min_pct
   out <- res[keep, , drop = FALSE]
   attr(out, "design") <- attr(res, "design")
   out
@@ -1454,6 +1474,19 @@ estimate_coexpression_thresholds <- function(seurat_obj, genes, background_cells
   out
 }
 
+
+# A new clustering makes the cluster-level annotation of the previous partition obsolete: ClusterIdents and cluster_names
+# (written by renaming and label transfer) are moved to *_previous columns, so that every function that reads ClusterIdents
+# first (composition, parameter export, condition comparison, Trajectory, CellChat default) uses the new clusters.
+# Returns list(obj, retired = names of the columns moved)
+retire_cluster_annotation <- function(seurat_obj) {
+  md <- seurat_obj@meta.data; retired <- character(0)
+  for (col in intersect(c("ClusterIdents", "cluster_names"), colnames(md))) {
+    md[[paste0(col, "_previous")]] <- md[[col]]; md[[col]] <- NULL; retired <- c(retired, col)
+  }
+  seurat_obj@meta.data <- md
+  list(obj = seurat_obj, retired = retired)
+}
 
 # Get cluster column - prioritize ClusterIdents over seurat_clusters over Idents
 get_cluster_column <- function(seurat_obj) {

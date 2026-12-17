@@ -120,7 +120,8 @@ generate_feature_scatter <- function(seurat_object,
   if (!is.null(clusters) && length(clusters) > 0) title_parts <- c(title_parts, paste("(Clusters:", paste(clusters, collapse = ", "), ")"))
   if (color_by != "cluster") title_parts <- c(title_parts, paste("- Colored by", color_by))
   if (!is.null(split_by)) title_parts <- c(title_parts, paste("- Split by", split_by))
-  if (threshold_gene1 > 0 || threshold_gene2 > 0) title_parts <- c(title_parts, paste0("(Thresholds: ", gene1, "≥", threshold_gene1, ", ", gene2, "≥", threshold_gene2, ")"))
+  # ">=" instead of U+2265: the base pdf() device cannot encode it (console warning "mbcsToSbcs: >= substituted for ≥")
+  if (threshold_gene1 > 0 || threshold_gene2 > 0) title_parts <- c(title_parts, paste0("(Thresholds: ", gene1, " >= ", threshold_gene1, ", ", gene2, " >= ", threshold_gene2, ")"))
   plot <- plot + labs(title = paste(title_parts, collapse = " "))
   return(plot)
 }

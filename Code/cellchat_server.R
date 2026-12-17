@@ -1,6 +1,8 @@
 ############################## Script Cell Chat Analysis ##############################
 # cellchat_server.R
 cellchat_server <- function(input, output, session) {
+  # Typed value of a numeric field checked against the limits shown by the interface (stops with a message naming the field)
+  num_in <- function(id, integer = FALSE, min = NULL, max = NULL, label = NULL) check_ui_number(input[[id]], id, get_ui_numeric_ranges(), integer, min, max, label)
   ############################## Loading Data ##############################
   
   # Initialize reactive values
@@ -35,7 +37,7 @@ cellchat_server <- function(input, output, session) {
     all_logs(c(current_logs, new_logs))
   }
   
- 
+  
   ############################## Load Seurat Object ##############################
   # One upload for every Cell-Hub RDS: a Seurat object, a saved analysis (Seurat + CellChat objects),
   # a legacy list of CellChat objects or a single CellChat object
@@ -46,7 +48,7 @@ cellchat_server <- function(input, output, session) {
       loadingModal("Loading Seurat object...")
       logs <- c(logs, "Starting Seurat object loading process...")
       
-      loaded_data <- readRDS(input$seurat_file_cellchat$datapath)
+      loaded_data <- read_rds_upload(input$seurat_file_cellchat$datapath)
       seurat_data <- NULL
       objects <- NULL
       
@@ -159,7 +161,7 @@ cellchat_server <- function(input, output, session) {
     })
   }))
   
- 
+  
   ############################## Load Database ##############################
   # Update available database checkboxes and the recommended confidence tiers when species changes
   observeEvent(input$species_cellchat, run_safely("species cellchat", {
@@ -329,11 +331,13 @@ cellchat_server <- function(input, output, session) {
   
   observeEvent(input$delete_gene_list_cellchat, run_safely("delete gene list", {
     name <- input$gene_list_selected_cellchat
-    if (is.null(name) || !nzchar(name)) stop("Select a list to delete")
     lists <- gene_lists_cellchat()
+    # The input keeps the deleted name after the menu is cleared: a further click reported the same list as deleted again
+    if (is.null(name) || !nzchar(name) || !name %in% names(lists)) stop("Select a list to delete")
     lists[[name]] <- NULL
     gene_lists_cellchat(lists)
-    updateSelectInput(session, "gene_list_selected_cellchat", choices = gene_list_choices(lists, none_label = NULL))
+    # No list selected after a deletion: the selection moved to the next list and a second click deleted it too
+    updateSelectInput(session, "gene_list_selected_cellchat", choices = gene_list_choices(lists, none_label = NULL), selected = character(0))
     showNotification(sprintf("Gene list '%s' deleted", name), type = "message")
   }))
   
@@ -448,6 +452,8 @@ cellchat_server <- function(input, output, session) {
       pattern <- paste(excluded_patterns, collapse = "|")
       meta_cols <- colnames(seurat_obj@meta.data)
       filtered_cols <- meta_cols[!grepl(pattern, meta_cols)]
+      # Columns that cannot define cell groups (continuous scores: one group per cell) are not offered
+      filtered_cols <- filtered_cols[vapply(filtered_cols, function(col) is_cellchat_grouping_column(seurat_obj@meta.data[[col]]), logical(1))]
       
       # SMART DEFAULT SELECTION for primary column
       preferred_columns <- c("ClusterIdents", "cluster_names", "seurat_clusters", "ident")
@@ -485,8 +491,10 @@ cellchat_server <- function(input, output, session) {
       updateSelectInput(session, "combine_with_column", choices = c("None" = "", filtered_cols), selected = "")
       updateSelectInput(session, "combine_with_column_2", choices = c("None" = "", filtered_cols), selected = "")
       updateSelectInput(session, "condition_filter_column", choices = c("None" = "", filtered_cols), selected = "")
-
+      
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error updating column choices:", conditionMessage(e)[1]), type = "warning", duration = 10)
     })
   })
@@ -546,7 +554,7 @@ cellchat_server <- function(input, output, session) {
   
   
   
- 
+  
   output$condition_values_ui <- renderUI({
     req(seurat_object_cellchat())
     
@@ -596,10 +604,10 @@ cellchat_server <- function(input, output, session) {
       return(tags$p(paste("Error:", e$message), style = "color: red; font-size: 12px;"))
     })
   })
-
- 
- 
-
+  
+  
+  
+  
   # Create and analyze CellChat object
   observeEvent(input$create_and_analyze_cellchat, {
     tryCatch({
@@ -738,8 +746,15 @@ cellchat_server <- function(input, output, session) {
         type = "message",
         duration = 5
       )
+      # Groups silently dropped by filterCommunication (10 cells or fewer): said here, and no longer offered in the plot selectors
+      if (length(analysis_result$small_groups) > 0) {
+        showNotification(paste0("Groups with 10 cells or fewer are excluded from the communication analysis (CellChat filter) and are not offered in the plots: ",
+                                paste(analysis_result$small_groups, collapse = ", ")), type = "warning", duration = 15)
+      }
       
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       removeModal()
       showNotification(paste("Error:", conditionMessage(e)[1]), type = "error", duration = 10)
       message("Full error: ", conditionMessage(e))
@@ -758,7 +773,7 @@ cellchat_server <- function(input, output, session) {
   }))
   
   
- 
+  
   # Fill the object selectors of the visualization tabs
   observe(run_safely("Interface update", persistent = FALSE, {
     req(cellchat_objects())
@@ -773,7 +788,7 @@ cellchat_server <- function(input, output, session) {
     req(input$subset_choose_cellchat)
     cellchat_obj <- cellchat_objects()[[input$subset_choose_cellchat]]
     req(cellchat_obj, !is.null(cellchat_obj@idents))
-    cell_types <- levels(cellchat_obj@idents)
+    cell_types <- communicating_groups(cellchat_obj)
     selected_sources <- isolate(input$sources_use_cellchat)
     selected_targets <- isolate(input$targets_use_cellchat)
     updateSelectizeInput(session, "sources_use_cellchat", choices = cell_types, selected = intersect(selected_sources, cell_types),
@@ -808,6 +823,10 @@ cellchat_server <- function(input, output, session) {
     tryCatch({
       cellchat_obj <- cellchat_objects()[[input$subset_choose_cellchat]]
       genes <- selected_gene_list(input$bubble_gene_list_cellchat)
+      # Letters or empty meant no threshold; a width or height of 0 / -1 gave "figure margins too large" while the plot was
+      # reported as generated
+      check_number(input$threshold_cellchat, "P-value cutoff", 1e-10, 1)
+      check_number(input$plot_width, "Width (px)", 400, 3000); check_number(input$plot_height, "Height (px)", 400, 3000)
       
       # Generate plot using helper
       result <- generate_bubble_plot(
@@ -824,9 +843,14 @@ cellchat_server <- function(input, output, session) {
       interaction_info <- get_interaction_type_info(cellchat_obj, result$communications)
       
       # Store plot and info
+      # Object and groups of the figure are stored with it: the downloads were named after the menus at download time,
+      # so the figure of one object was saved under the name of the object selected afterwards
       bubble_plot(list(
         plot = result$plot,
-        interaction_info = interaction_info
+        interaction_info = interaction_info,
+        object_name = input$subset_choose_cellchat,
+        sources = input$sources_use_cellchat,
+        targets = input$targets_use_cellchat
       ))
       
       # Genes of the list absent from the significant interactions
@@ -841,18 +865,24 @@ cellchat_server <- function(input, output, session) {
         type_counts <- table(interaction_info$interaction_type)
         type_summary <- paste(names(type_counts), type_counts, sep = ": ", collapse = ", ")
         showNotification(
-          paste("Generated", result$n_interactions, "L-R pairs. By type:", type_summary),
+          # n_interactions counts sender-receiver-pair rows; the types are counted on unique L-R pairs (the two numbers were
+          # presented as the same quantity and did not add up)
+          sprintf("Generated %d interactions (%d unique L-R pairs). L-R pairs by type: %s", result$n_interactions, sum(type_counts), type_summary),
           type = "message",
           duration = 5
         )
       } else {
         showNotification(
-          paste("Generated", result$n_interactions, "ligand-receptor pairs"),
+          paste("Generated", result$n_interactions, "interactions (sender-receiver-L-R rows)"),
           type = "message"
         )
       }
       
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
+      # The previous figure no longer matches the settings: cleared so the download cannot deliver it
+      bubble_plot(NULL)
       showNotification(paste("Error:", e$message), type = "error")
     })
   }))
@@ -868,33 +898,37 @@ cellchat_server <- function(input, output, session) {
     plot_obj
   }, width = function() {
     # Use a default value if nothing is specified
-    if(is.null(input$plot_width) || is.na(as.numeric(input$plot_width))) {
-      return(1000)  # Default value
-    }
-    return(as.numeric(input$plot_width))
+    return(bubble_size_px(input$plot_width, 1000))
   }, height = function() {
     # Use a default value if nothing is specified
-    if(is.null(input$plot_height) || is.na(as.numeric(input$plot_height))) {
-      return(800)  # Default value
-    }
-    return(as.numeric(input$plot_height))
+    return(bubble_size_px(input$plot_height, 800))
   })
   
-  # Download bubble plot - UTILISE LE HELPER EXISTANT
+  # Bubble plot size in pixels: the field value when it is within 400-3000 (checked with a message when the plot is generated),
+  # otherwise the default, so that a value typed afterwards cannot break the display or the export
+  bubble_size_px <- function(value, default) if (is.numeric(value) && length(value) == 1 && is.finite(value) && value >= 400 && value <= 3000) value else default
+
+  # A figure made for another object is not shown nor downloaded once the object selector changes
+  observeEvent(input$subset_choose_cellchat, {
+    bp <- bubble_plot()
+    if (!is.null(bp) && !identical(bp$object_name, input$subset_choose_cellchat)) bubble_plot(NULL)
+  }, ignoreInit = TRUE)
+
+  # Download bubble plot: named after the object and groups of the figure
   output$download_bubble_plot <- createDownloadHandler(
-    reactive_data = reactive({ bubble_plot()$plot }),  # Juste le plot
-    object_name_reactive = reactive({ input$subset_choose_cellchat }),
+    reactive_data = reactive({ bubble_plot()$plot }),
+    object_name_reactive = reactive({ bubble_plot()$object_name }),
     data_name = reactive({ 
       paste0("BubblePlot_", 
-             paste(head(input$sources_use_cellchat, 2), collapse = "_"),
+             paste(head(bubble_plot()$sources, 2), collapse = "_"),
              "_to_",
-             paste(head(input$targets_use_cellchat, 2), collapse = "_"))
+             paste(head(bubble_plot()$targets, 2), collapse = "_"))
     }),
     download_type = "plot",
     plot_params = list(
       file_type = reactive({ input$bubble_plot_format }),
-      width = reactive({ input$plot_width / 72 }),
-      height = reactive({ input$plot_height / 72 }),
+      width = reactive({ bubble_size_px(input$plot_width, 1000) / 72 }),
+      height = reactive({ bubble_size_px(input$plot_height, 800) / 72 }),
       dpi = 300
     )
   )
@@ -908,12 +942,12 @@ cellchat_server <- function(input, output, session) {
       }
       return(info)
     }),
-    object_name_reactive = reactive({ input$subset_choose_cellchat }),
+    object_name_reactive = reactive({ bubble_plot()$object_name }),
     data_name = "InteractionTypes",
     download_type = "csv"
   )
   
- 
+  
   
   # Reactive value pour stocker le plot
   chord_plot <- reactiveVal()
@@ -923,7 +957,7 @@ cellchat_server <- function(input, output, session) {
     req(input$cellchat_obj_chord)
     cellchat_obj <- cellchat_objects()[[input$cellchat_obj_chord]]
     req(cellchat_obj, !is.null(cellchat_obj@idents))
-    cell_types <- levels(cellchat_obj@idents)
+    cell_types <- communicating_groups(cellchat_obj)
     updateSelectizeInput(session, "sender_groups", choices = cell_types, selected = NULL)
     updateSelectizeInput(session, "receiver_groups", choices = cell_types, selected = NULL)
   })
@@ -982,16 +1016,19 @@ cellchat_server <- function(input, output, session) {
       div(class = "color-inputs", info_banner, color_inputs)
       
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       print(paste("Error in color inputs generation:", e$message))
       return(NULL)
     })
   })
   
   observeEvent(input$generate_chord_plot, run_safely("generate chord plot", {
-    req(input$cellchat_obj_chord)
-    req(length(input$sender_groups) > 0)
-    req(length(input$receiver_groups) > 0)
-    
+    # Missing choices gave no message and left the previous plot on screen
+    if (!isTruthy(input$cellchat_obj_chord)) { showNotification("Create or load a CellChat object first", type = "warning"); return() }
+    if (length(input$sender_groups) == 0 || length(input$receiver_groups) == 0) {
+      showNotification("Select at least one sender group and one receiver group", type = "warning"); return()
+    }
     showNotification("Generating chord plot...", type = "message", duration = 2)
     
     tryCatch({
@@ -1020,12 +1057,15 @@ cellchat_server <- function(input, output, session) {
       # Render at >= 1200 px so the image stays sharp when the display size is increased
       png_size <- max(1200L, as.integer(input$chord_plot_dims %||% 800))
       
+      # Letters, empty or 2 meant no threshold (263 interactions instead of 197); top N letters, empty or -1 meant all
+      chord_threshold <- check_number(input$prob_threshold_chord, "P-value cutoff", 1e-10, 1)
+      chord_top_n <- check_number(input$chord_top_n, "Top interactions (0 = all)", 0, Inf, integer = TRUE)
       result <- generate_chord_plot(
         cellchat_obj  = cellchat_obj,
         senders       = input$sender_groups,
         receivers     = input$receiver_groups,
-        threshold     = input$prob_threshold_chord,
-        top_n         = input$chord_top_n %||% 0,
+        threshold     = chord_threshold,
+        top_n         = chord_top_n,
         custom_colors = custom_colors,
         label_size    = input$chord_label_size,
         plot_size     = png_size,
@@ -1035,6 +1075,8 @@ cellchat_server <- function(input, output, session) {
       # Delete the previous temporary PNG before replacing it
       previous <- chord_plot()
       if (!is.null(previous) && !is.null(previous$output_path) && file.exists(previous$output_path)) unlink(previous$output_path)
+      # Object drawn, used by the file name (the object menu may change before the download)
+      result$object_name <- input$cellchat_obj_chord
       chord_plot(result)
       # Genes of the list absent from the significant interactions
       if (length(result$genes_absent) > 0) {
@@ -1049,6 +1091,10 @@ cellchat_server <- function(input, output, session) {
         type = "message"
       )
     }, error = function(e) {
+      # The previous figure no longer matches the settings: cleared so the download cannot deliver it
+      previous <- chord_plot()
+      if (!is.null(previous) && !is.null(previous$output_path) && file.exists(previous$output_path)) unlink(previous$output_path)
+      chord_plot(NULL)
       showNotification(paste("Error:", e$message), type = "error")
     })
   }))
@@ -1086,16 +1132,15 @@ cellchat_server <- function(input, output, session) {
   # Every format uses the physical size of the displayed PNG (png_size px at 150 dpi) and the same margins,
   # so text and sectors keep the same proportions; the export width only sets the pixel count of raster files
   output$download_chord_plot <- downloadHandler(
-    filename = function() {
-      obj_name <- input$cellchat_obj_chord
-      timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
-      paste0("ChordPlot_", obj_name, "_", timestamp, ".", input$chord_plot_format)
-    },
+    # Same sanitized, length-capped name as the split chord (the object name may hold spaces or accents)
+    filename = function() generateFileName(chord_plot()$object_name %||% input$cellchat_obj_chord, "ChordPlot", input$chord_plot_format),
     content = function(file) {
-      req(chord_plot())
+      # After a failed generation the plot is cleared: a visible message instead of a silently cancelled download
+      stop_if_no_result(!is.null(chord_plot()), "Nothing to download yet: generate the chord plot first (the last generation failed).")
       tryCatch({
         size_in <- (chord_plot()$png_size %||% 1200) / 150
-        raster_res <- max(72, as.numeric(input$chord_export_dpi %||% 300))
+        # Resolution checked for raster formats only (an empty or negative value used to reach the PNG device)
+        raster_res <- if (input$chord_plot_format %in% c("png", "jpeg", "tiff")) checked_export_dpi(input$chord_export_dpi %||% 300) else 300
         width_px <- round(size_in * raster_res)
         if (input$chord_plot_format == "pdf") {
           pdf(file, width = size_in, height = size_in)
@@ -1118,19 +1163,36 @@ cellchat_server <- function(input, output, session) {
         showNotification("Plot downloaded successfully!", type = "message")
         
       }, error = function(e) {
-        showNotification(paste("Download error:", e$message), type = "error")
+        # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+        if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
+        showNotification(paste("Download error:", conditionMessage(e)[1]), type = "error")
+        # Re-raised so the browser cancels the download instead of saving an empty file
+        stop(e)
       })
     }
   )
   # ---- Split chord plots ----
   split_chord_plot   <- reactiveVal(NULL)
-  split_chord_lr_data <- reactiveVal(NULL)  
+  split_chord_lr_data <- reactiveVal(NULL)
+  # Object, mode, groups and cutoff the L-R pairs were loaded for: Generate used the pairs of the previous object or groups
+  # and silently left out the interactions of the new selection
+  split_chord_selection_key <- function() {
+    mode <- input$split_chord_mode %||% "split"
+    groups <- if (identical(mode, "pairs")) {
+      n_grp <- suppressWarnings(as.integer(input$split_chord_n_groups)); if (is.na(n_grp)) n_grp <- 0L
+      lapply(seq_len(n_grp), function(i) list(sort(input[[paste0("split_chord_pair", i, "_senders")]] %||% character(0)),
+                                              sort(input[[paste0("split_chord_pair", i, "_receivers")]] %||% character(0))))
+    } else list(sort(input$split_chord_senders %||% character(0)), sort(input$split_chord_receivers %||% character(0)))
+    list(object = input$cellchat_obj_split_chord, mode = mode, groups = groups, threshold = input$split_chord_threshold)
+  }
+  # The loaded pairs (and their table) belong to one object: cleared when another object is selected
+  observeEvent(input$cellchat_obj_split_chord, { split_chord_lr_data(NULL) }, ignoreInit = TRUE)
   
   observe({
     req(input$cellchat_obj_split_chord)
     tryCatch({
       obj <- cellchat_objects()[[input$cellchat_obj_split_chord]]
-      ct  <- levels(obj@idents)
+      ct  <- communicating_groups(obj)
       updateSelectizeInput(session, "split_chord_senders",   choices = ct)
       updateSelectizeInput(session, "split_chord_receivers", choices = ct)
     }, error = function(e) NULL)
@@ -1138,11 +1200,12 @@ cellchat_server <- function(input, output, session) {
   
   # Dynamic group definition UI for pairs mode — N groups, cell type choices from selected object
   output$split_chord_pairs_ui <- renderUI({
-    req(input$split_chord_n_groups)
-    n_grp <- max(2L, as.integer(input$split_chord_n_groups))
+    n_grp <- tryCatch(check_number(input$split_chord_n_groups, "Number of groups", 2, 8, integer = TRUE), error = function(e) NULL)
+    # Invalid number of groups: the group blocks stay hidden until it is corrected (Load LR pairs says why)
+    req(n_grp)
     ct <- tryCatch({
       obj <- cellchat_objects()[[input$cellchat_obj_split_chord]]
-      if (!is.null(obj)) levels(obj@idents) else character(0)
+      if (!is.null(obj)) communicating_groups(obj) else character(0)
     }, error = function(e) character(0))
     grp_colors <- tryCatch(
       RColorBrewer::brewer.pal(max(3L, n_grp), "Set2")[seq_len(n_grp)],
@@ -1171,7 +1234,8 @@ cellchat_server <- function(input, output, session) {
     tryCatch({
       req(input$split_chord_custom_colors)
       all_cts <- if (isTRUE(input$split_chord_mode == "pairs")) {
-        n_grp <- max(2L, as.integer(input$split_chord_n_groups))
+        n_grp <- tryCatch(check_number(input$split_chord_n_groups, "Number of groups", 2, 8, integer = TRUE), error = function(e) NULL)
+        req(n_grp)
         unique(unlist(lapply(seq_len(n_grp), function(i) {
           c(input[[paste0("split_chord_pair", i, "_senders")]],
             input[[paste0("split_chord_pair", i, "_receivers")]])
@@ -1229,11 +1293,15 @@ cellchat_server <- function(input, output, session) {
     req(input$cellchat_obj_split_chord)
     tryCatch({
       obj    <- cellchat_objects()[[input$cellchat_obj_split_chord]]
-      thresh <- input$split_chord_threshold
+      # Threshold 0 logged "dim(X) must have a positive length" with a misleading message; letters or 2 were accepted.
+      # subsetCommunication(thresh = ) keeps interactions with a p-value strictly below thresh (CellChat convention, p < 0.05):
+      # the field is labelled "P-value cutoff (p <)", as in the chord and bubble plots
+      thresh <- check_number(input$split_chord_threshold, "P-value cutoff", 1e-10, 1)
       mode   <- input$split_chord_mode
       
       if (mode == "pairs") {
-        n_grp <- max(2L, as.integer(input$split_chord_n_groups))
+        # 0, 1 or 2.5 became 2 silently; empty or letters removed every group block
+        n_grp <- check_number(input$split_chord_n_groups, "Number of groups", 2, 8, integer = TRUE)
         groups_def <- lapply(seq_len(n_grp), function(i) {
           lbl <- trimws(input[[paste0("split_chord_pair", i, "_label")]])
           if (nchar(lbl) == 0) lbl <- paste("Group", i)
@@ -1250,7 +1318,8 @@ cellchat_server <- function(input, output, session) {
           stop(sprintf("Groups %s: please select at least one source and one target",
                        paste(missing_grps, collapse = ", ")))
       } else {
-        req(input$split_chord_senders, input$split_chord_receivers)
+        # req() here gave a notification reading only "Error:"
+        if (length(input$split_chord_senders) == 0 || length(input$split_chord_receivers) == 0) stop("Select at least one sender and one receiver group")
         split_by     <- input$split_chord_by
         sources      <- input$split_chord_senders
         targets      <- input$split_chord_receivers
@@ -1324,7 +1393,9 @@ cellchat_server <- function(input, output, session) {
         combo_lr     = combo_lr,
         per_group    = per_group_lr,
         split_groups = split_groups,
-        groups_def   = groups_def
+        groups_def   = groups_def,
+        threshold    = thresh,
+        key          = split_chord_selection_key()
       ))
       
       total_lr <- length(all_keys)
@@ -1336,6 +1407,8 @@ cellchat_server <- function(input, output, session) {
       )
       
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error:", conditionMessage(e)[1]), type = "error", duration = 5)
       message("load_split_chord_lr error: ", conditionMessage(e)[1])
     })
@@ -1401,7 +1474,7 @@ cellchat_server <- function(input, output, session) {
     
     do.call(tagList, Filter(Negate(is.null), ui_parts))
   })
-    
+  
   # Last known state of each "Include all" checkbox, so only the box that changed updates its own selector
   split_chord_checkbox_state <- new.env(parent = emptyenv())
   observe(run_safely("Interface update", persistent = FALSE, {
@@ -1425,14 +1498,17 @@ cellchat_server <- function(input, output, session) {
   observeEvent(input$generate_split_chord, run_safely("generate split chord", {
     mode <- input$split_chord_mode
     req(input$cellchat_obj_split_chord)
+    # Export width checked here with a message (the download silently fell back to the default)
+    check_number(input$split_chord_export_width, "Width/plot (px)", 600, 3000)
     if (mode == "pairs") {
-      n_grp <- max(2L, as.integer(input$split_chord_n_groups))
+      n_grp <- check_number(input$split_chord_n_groups, "Number of groups", 2, 8, integer = TRUE)
+      # Messages instead of req(): the button silently did nothing and the previous plot stayed on screen
       for (i in seq_len(n_grp)) {
-        req(input[[paste0("split_chord_pair", i, "_senders")]],
-            input[[paste0("split_chord_pair", i, "_receivers")]])
+        if (length(input[[paste0("split_chord_pair", i, "_senders")]]) == 0 || length(input[[paste0("split_chord_pair", i, "_receivers")]]) == 0)
+          stop(sprintf("Select at least one sender and one receiver group in pair %d.", i), call. = FALSE)
       }
     } else {
-      req(input$split_chord_senders, input$split_chord_receivers)
+      if (length(input$split_chord_senders) == 0 || length(input$split_chord_receivers) == 0) stop("Select at least one sender and one receiver group.", call. = FALSE)
     }
     
     tryCatch({
@@ -1442,6 +1518,10 @@ cellchat_server <- function(input, output, session) {
       
       if (is.null(lr_data)) {
         showNotification("Please click 'Load LR pairs' first", type = "warning")
+        return()
+      }
+      if (!identical(lr_data$key, split_chord_selection_key())) {
+        showNotification("The object, groups or p-value cutoff changed since the L-R pairs were loaded: click 'Load LR pairs' again.", type = "warning", duration = 8)
         return()
       }
       
@@ -1459,7 +1539,7 @@ cellchat_server <- function(input, output, session) {
       message(sprintf("generate_split_chord: %d LR pairs selected", length(selected_lr)))
       
       all_cts <- if (mode == "pairs") {
-        n_grp <- max(2L, as.integer(input$split_chord_n_groups))
+        n_grp <- check_number(input$split_chord_n_groups, "Number of groups", 2, 8, integer = TRUE)
         unique(unlist(lapply(seq_len(n_grp), function(i) {
           c(input[[paste0("split_chord_pair", i, "_senders")]],
             input[[paste0("split_chord_pair", i, "_receivers")]])
@@ -1492,7 +1572,7 @@ cellchat_server <- function(input, output, session) {
         split_by         = if (mode == "split") input$split_chord_by        else "source",
         pairs            = pairs_arg,
         selected_lr_keys = selected_lr,
-        threshold        = input$split_chord_threshold,
+        threshold        = lr_data$threshold,
         label_distance   = input$split_chord_label_distance,
         custom_colors    = custom_colors,
         show_title       = isTRUE(input$split_chord_show_title),
@@ -1500,10 +1580,13 @@ cellchat_server <- function(input, output, session) {
         gap_outer        = input$split_chord_gap_outer,
         plot_size        = as.integer(input$split_chord_dims)
       )
-      
+      # Object drawn, used by the file name (the object menu may change before the download)
+      result$object_name <- input$cellchat_obj_split_chord
       split_chord_plot(result)
       
     }, error = function(e) {
+      # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+      if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
       showNotification(paste("Error:", conditionMessage(e)[1]), type = "error", duration = 6)
       message("generate_split_chord error: ", conditionMessage(e)[1])
     })
@@ -1532,16 +1615,31 @@ cellchat_server <- function(input, output, session) {
   }, deleteFile = FALSE)
   
   output$download_split_chord <- downloadHandler(
-    filename = function() generateFileName(input$cellchat_obj_split_chord, "SplitChord", input$split_chord_format),
+    filename = function() generateFileName(split_chord_plot()$object_name %||% input$cellchat_obj_split_chord, "SplitChord", input$split_chord_format),
     content = function(file) {
       req(split_chord_plot())
       result    <- split_chord_plot()
       n_plots   <- result$n_plots
-      width_px  <- as.integer(input$split_chord_export_width %||% 1200)
-      if (is.na(width_px) || width_px < 100) width_px <- 1200L
-      dpi       <- as.integer(input$split_chord_export_dpi %||% 300)
+      # Invalid widths silently gave the default width: refused with a message, as when the split chord is generated
+      width_px <- tryCatch(check_number(input$split_chord_export_width, "Width/plot (px)", 600, 3000, integer = TRUE), error = function(e) {
+        showNotification(paste("Download failed:", conditionMessage(e)), type = "error", duration = 8)
+        stop(conditionMessage(e), call. = FALSE)
+      })
       width_in  <- 8 * n_plots
       height_in <- 8
+      # Resolution and pixel size checked before the device opens: a bad value used to give an empty file or crash R
+      dpi <- tryCatch({
+        if (input$split_chord_format %in% c("png", "jpeg", "tiff")) {
+          checked <- checked_export_dpi(input$split_chord_export_dpi %||% 300)
+          check_export_pixels(width_px * n_plots / checked, width_px / checked, checked)
+          checked
+        } else 300
+      }, error = function(e) {
+        # req() inside tryCatch(): stop silently as req() does (its condition was shown as a bare "Error:")
+        if (inherits(e, "shiny.silent.error")) { removeModal(); return(invisible(NULL)) }
+        showNotification(paste("Download failed:", conditionMessage(e)[1]), type = "error", duration = 8)
+        stop(e)
+      })
       switch(input$split_chord_format,
              "svg"  = svg(file, width = width_in, height = height_in),
              "pdf"  = pdf(file, width = width_in, height = height_in, pointsize = 12),

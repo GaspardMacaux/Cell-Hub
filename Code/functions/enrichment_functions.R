@@ -40,10 +40,14 @@ orgdb_description <- function(species) {
 # Gene sets of a GMT file (one set per line: name <tab> description <tab> gene <tab> gene ...) as a two-column
 # data.frame (term, gene). Duplicated pairs and empty genes are removed.
 read_gmt_gene_sets <- function(path) {
-  lines <- readLines(path, warn = FALSE)
-  parts <- strsplit(lines[nzchar(trimws(lines))], "\t", fixed = TRUE)
+  gmt_error <- "No gene set found: a GMT file is a text file with one set per line, name <tab> description <tab> genes separated by tabs"
+  # A binary file (e.g. an .rds) gave the raw "error in evaluating the argument 'x' ... '%in%'"
+  lines <- tryCatch(readLines(path, warn = FALSE, encoding = "UTF-8", skipNul = TRUE), error = function(e) stop(gmt_error, call. = FALSE))
+  # Control characters other than tab: a binary file (readLines decompresses gzip, so an .rds file reads as text lines)
+  if (any(!validUTF8(lines)) || any(grepl("[\\x01-\\x08\\x0b\\x0c\\x0e-\\x1f]", lines, perl = TRUE))) stop(gmt_error, call. = FALSE)
+  parts <- tryCatch(strsplit(lines[nzchar(trimws(lines))], "\t", fixed = TRUE), error = function(e) stop(gmt_error, call. = FALSE))
   parts <- parts[lengths(parts) >= 3]
-  if (length(parts) == 0) stop("No gene set found: a GMT file has one set per line, name <tab> description <tab> genes separated by tabs")
+  if (length(parts) == 0) stop(gmt_error, call. = FALSE)
   term2gene <- data.frame(term = rep(trimws(vapply(parts, `[`, character(1), 1)), lengths(parts) - 2),
                           gene = trimws(unlist(lapply(parts, function(p) p[-(1:2)]), use.names = FALSE)), stringsAsFactors = FALSE)
   term2gene <- unique(term2gene[nzchar(term2gene$gene), , drop = FALSE])
@@ -85,9 +89,42 @@ gene_set_names <- function(ids) {
   return(unname(out))
 }
 
+# Species family of gene symbols from their letter case: human symbols are upper case (MYH7), mouse and rat symbols are
+# capitalized (Myh7). Only symbols starting with a letter are counted (1700001C19Rik, mt-Co1 are left out).
+# Returns "human", "rodent", or NA when fewer than min_fraction of the symbols agree.
+guess_symbol_case_species <- function(genes, min_fraction = 0.7) {
+  genes <- unique(genes[!is.na(genes) & grepl("^[A-Za-z][A-Za-z0-9]", genes)])
+  if (length(genes) < 50) return(NA_character_)
+  upper <- mean(!grepl("[a-z]", genes))
+  capitalized <- mean(grepl("^[A-Z]", genes) & !grepl("[A-Z]", substring(genes, 2)))
+  if (upper >= min_fraction) return("human")
+  if (capitalized >= min_fraction) return("rodent")
+  return(NA_character_)
+}
+
+# Built-in gene sets to select for a dataset: kept when they match the symbol case of the dataset genes (or when the user
+# chose a GMT file), otherwise human for upper-case symbols and the loading species (mouse or rat) for capitalized ones
+default_enrichment_gene_sets <- function(genes, current = "mouse", loaded_species = NULL) {
+  if (identical(current, "gmt")) return(current)
+  family <- guess_symbol_case_species(genes)
+  if (is.na(family)) return(current)
+  if (family == "human") return("human")
+  # The species chosen at loading decides between mouse and rat (capitalized symbols in both): the radio button starts on
+  # "mouse", which was kept for a rat dataset
+  if (isTRUE(loaded_species %in% c("mouse", "rat"))) return(loaded_species)
+  if (current %in% c("mouse", "rat")) return(current)
+  return("mouse")
+}
+
 # Gene sets for a test: GO of the species when term2gene is NULL, otherwise the user sets; restricted to the universe
 # and to sets of min_size-max_size universe genes. Returns a named list of gene vectors (fgsea pathway format).
+# GO of another species (MYH7 against mouse symbols) matches only a few genes by chance: the run stops with a clear message.
 prepare_gene_sets <- function(universe, species, ontology, term2gene, min_size, max_size) {
+  if (is.null(term2gene)) {
+    known <- AnnotationDbi::keys(enrichment_orgdb(species), keytype = "SYMBOL")
+    fraction <- mean(unique(universe) %in% known)
+    if (fraction < 0.2) stop(sprintf("Only %.0f%% of the dataset genes are %s gene symbols: select the Gene Ontology of the dataset's species", 100 * fraction, species))
+  }
   t2g <- if (is.null(term2gene)) go_gene_sets(universe, species, ontology) else term2gene[term2gene$gene %in% universe, c("term", "gene"), drop = FALSE]
   if (nrow(t2g) == 0) stop("No gene of the universe is annotated in the selected gene sets")
   sets <- split(t2g$gene, t2g$term)
@@ -231,16 +268,18 @@ run_gsea <- function(ranked, species = "mouse", ontology = "BP", term2gene = NUL
   if (length(gs$sets) == 0) stop(sprintf("No gene set of %d-%d ranked genes", min_size, max_size))
   set.seed(seed)
   # Ties in log2 fold changes are expected (many genes near 0) and only affect the order within tied genes
+  # "P-values were likely overestimated" went to the console only: it is muffled here and reported through log2err (NA = p-value is an
+  # upper bound, i.e. conservative), kept in the table and counted for the completion message
   res <- withCallingHandlers(fgsea::fgsea(pathways = gs$sets, stats = ranked, minSize = min_size, maxSize = max_size, eps = 0, nPermSimple = 10000, nproc = 1),
-                             warning = function(w) if (grepl("ties in the preranked stats", conditionMessage(w), fixed = TRUE)) invokeRestart("muffleWarning"))
+                             warning = function(w) if (grepl("ties in the preranked stats|P-values were likely overestimated", conditionMessage(w))) invokeRestart("muffleWarning"))
   res <- as.data.frame(res[!is.na(res$pval), ])
-  if (nrow(res) == 0) return(list(table = data.frame(), n_ranked = length(ranked)))
+  if (nrow(res) == 0) return(list(table = data.frame(), n_ranked = length(ranked), n_upper_bound = 0L))
   table <- data.frame(ID = res$pathway, Description = gene_set_names(res$pathway), setSize = res$size, enrichmentScore = res$ES, NES = res$NES,
-                      pvalue = res$pval, p.adjust = stats::p.adjust(res$pval, method = "BH"),
+                      pvalue = res$pval, p.adjust = stats::p.adjust(res$pval, method = "BH"), log2err = res$log2err,
                       core_enrichment = vapply(res$leadingEdge, paste, character(1), collapse = "/"), stringsAsFactors = FALSE)
   table <- table[order(table$p.adjust, -abs(table$NES), table$ID), , drop = FALSE]
   rownames(table) <- NULL
-  return(list(table = table, n_ranked = length(ranked)))
+  return(list(table = table, n_ranked = length(ranked), n_upper_bound = sum(is.na(table$log2err))))
 }
 
 # Full enrichment run from the tab settings (no Shiny code: inputs are passed as a list).
@@ -306,7 +345,14 @@ run_enrichment_analysis <- function(obj, settings, stored_tables = NULL, gmt = N
   ontology <- if (use_gmt) NA_character_ else settings$ontology %||% "BP"
   min_size <- settings$min_size %||% 10; max_size <- settings$max_size %||% 500
   max_p_adj <- settings$ora_max_p_adj %||% 0.05; min_log2fc <- settings$ora_min_log2fc %||% 0.25; direction <- settings$direction %||% "up"
-  ora <- if ("ORA" %in% methods) run_ora_directions(de, direction, universe, max_p_adj, min_log2fc, species, ontology, term2gene, min_size, max_size) else NULL
+  # A comparison with no gene passing the ORA thresholds is a normal outcome: with GSEA also selected it is reported as a note and
+  # the GSEA still runs (the ORA error aborted the whole analysis); with ORA alone the message is shown as before
+  ora_skip_note <- NULL
+  ora <- if ("ORA" %in% methods) {
+    if ("GSEA" %in% methods) tryCatch(run_ora_directions(de, direction, universe, max_p_adj, min_log2fc, species, ontology, term2gene, min_size, max_size),
+                                      error = function(e) { ora_skip_note <<- conditionMessage(e); NULL })
+    else run_ora_directions(de, direction, universe, max_p_adj, min_log2fc, species, ontology, term2gene, min_size, max_size)
+  } else NULL
   ranked <- if ("GSEA" %in% methods) rank_genes_for_gsea(de, seed = 42) else NULL
   gsea <- if (!is.null(ranked)) run_gsea(ranked, species, ontology, term2gene, min_size, max_size, seed = 42) else NULL
   gene_sets_desc <- if (use_gmt) sprintf("GMT file: %s%s", gmt$file, if (!is.null(gmt$md5)) paste0(" (md5 ", gmt$md5, ")") else "") else orgdb_description(species)
@@ -327,7 +373,8 @@ run_enrichment_analysis <- function(obj, settings, stored_tables = NULL, gmt = N
   }
   gene_set_label <- if (use_gmt) paste("Gene sets:", gmt$file) else sprintf("Gene Ontology %s, %s", c(BP = "biological process", MF = "molecular function", CC = "cellular component")[[ontology]], species)
   if (!is.null(ora) && length(ora$notes) > 0) params <- rbind(params, data.frame(parameter = "ORA skipped", value = paste(ora$notes, collapse = "; "), stringsAsFactors = FALSE))
-  return(list(ora = ora, gsea = gsea, label = label, params = params, gsea_skipped = gsea_skipped, gene_set_label = gene_set_label))
+  if (!is.null(ora_skip_note)) params <- rbind(params, data.frame(parameter = "ORA skipped", value = ora_skip_note, stringsAsFactors = FALSE))
+  return(list(ora = ora, gsea = gsea, label = label, params = params, gsea_skipped = gsea_skipped, gene_set_label = gene_set_label, ora_skip_note = ora_skip_note))
 }
 
 # Entry of the stored-table list (same structure as storeDETable) holding an enrichment run: ORA and GSEA rows in one
@@ -357,8 +404,10 @@ enrichment_storage_entry <- function(res, max_p_adj = 0.05) {
 # Number of sets below the adjusted p-value cutoff in each result, for the completion message
 enrichment_done_message <- function(res, max_p_adj = 0.05) {
   n_sig <- function(r) if (is.null(r) || nrow(r$table) == 0) 0 else sum(r$table$p.adjust <= max_p_adj, na.rm = TRUE)
-  return(paste0("Enrichment done: ", if (is.null(res$ora)) "" else sprintf("ORA %d significant sets ", n_sig(res$ora)),
-                if (is.null(res$gsea)) "" else sprintf("GSEA %d significant sets", n_sig(res$gsea))))
+  n_upper <- if (is.null(res$gsea)) 0 else (res$gsea$n_upper_bound %||% 0)
+  return(paste0("Enrichment done: ", if (!is.null(res$ora_skip_note)) "ORA not run (no gene passes its thresholds) " else if (is.null(res$ora)) "" else sprintf("ORA %d significant sets ", n_sig(res$ora)),
+                if (is.null(res$gsea)) "" else sprintf("GSEA %d significant sets", n_sig(res$gsea)),
+                if (n_upper > 0) sprintf(" (GSEA: %d p-values are upper bounds, log2err empty in the table)", n_upper) else ""))
 }
 
 # Text summary of a run (label and parameters)
@@ -375,7 +424,7 @@ enrichment_file_stub <- function(label) {
 
 # Columns shown and exported for each method
 enrichment_table_columns <- function(method = "ORA") {
-  if (identical(method, "GSEA")) return(c("ID", "Description", "setSize", "enrichmentScore", "NES", "pvalue", "p.adjust", "core_enrichment"))
+  if (identical(method, "GSEA")) return(c("ID", "Description", "setSize", "enrichmentScore", "NES", "pvalue", "p.adjust", "log2err", "core_enrichment"))
   return(c("direction", "ID", "Description", "GeneRatio", "BgRatio", "fold_enrichment", "Count", "pvalue", "p.adjust", "geneID"))
 }
 
@@ -390,7 +439,8 @@ enrichment_signed_score <- function(tab, method = "ORA") {
 # Colour scale of the signed score: white for terms above the adjusted p-value cutoff, then four shades of red (up) or blue
 # (down) at cutoff, +2, +5 and +10 units of -log10(adjusted p). Returns the 8 breaks and the 9 background / 9 text colours.
 enrichment_score_scale <- function(max_p_adj = 0.05) {
-  cut <- -log10(max_p_adj) - 1e-9
+  # A cutoff of 1 gave -log10(1) = 0, so the negative and positive breaks crossed and DT::styleInterval() refused them
+  cut <- max(-log10(max_p_adj) - 1e-9, 1e-9)
   steps <- c(cut, cut + 2, cut + 5, cut + 10)
   return(list(breaks = c(-rev(steps), steps),
               fill = c("#2166AC", "#4393C3", "#92C5DE", "#D1E5F0", "#FFFFFF", "#FDDBC7", "#F4A582", "#D6604D", "#B2182B"),

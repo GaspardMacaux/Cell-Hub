@@ -38,8 +38,8 @@ has_valid_pseudotime <- function(cds) {
 prepare_seurat_for_monocle <- function(seurat_obj) {
   if (!inherits(seurat_obj, "Seurat")) stop("The object is not a Seurat object")
   if (!"RNA" %in% names(seurat_obj@assays)) stop("No RNA assay found: Monocle conversion requires RNA counts")
-  # The conversion transfers the reduction named exactly 'umap'
-  if (!"umap" %in% names(seurat_obj@reductions)) stop("No 'umap' reduction found: run UMAP before trajectory analysis")
+  # Any UMAP-like reduction is transferred ('umap', or 'Xumap_' imported from an h5ad file), as in the other modules
+  if (is.null(get_umap_reduction(seurat_obj))) stop("No UMAP reduction found: run UMAP before trajectory analysis")
   if (inherits(seurat_obj[["RNA"]], "Assay5") && length(SeuratObject::Layers(seurat_obj[["RNA"]], search = "counts")) > 1) {
     seurat_obj <- SeuratObject::JoinLayers(seurat_obj, assay = "RNA")
   }
@@ -82,7 +82,9 @@ seurat_to_monocle <- function(seurat_obj) {
     pca <- Embeddings(seurat_obj, "pca")
     if (nrow(pca) == ncol(cds)) reducedDims(cds)[["PCA"]] <- pca
   }
-  umap <- Embeddings(seurat_obj, "umap")
+  # First two dimensions of the UMAP-like reduction (an imported embedding may carry more columns)
+  umap <- Embeddings(seurat_obj, get_umap_reduction(seurat_obj))[, 1:2, drop = FALSE]
+  colnames(umap) <- c("UMAP_1", "UMAP_2")
   if (nrow(umap) != ncol(cds)) stop("UMAP dimensions do not match the number of cells")
   reducedDims(cds)[["UMAP"]] <- umap
   cds <- estimate_size_factors(cds)
@@ -268,6 +270,9 @@ plot_genes_along_pseudotime <- function(cds, genes, min_expr = 0.1, cell_size = 
                                 trend_formula = "~ splines::ns(Pseudotime, df=3)", label_by_short_name = TRUE)
   # Width of the trend lines (geom_line layers added by Monocle)
   for (i in seq_along(p$layers)) if (inherits(p$layers[[i]]$geom, "GeomLine")) p$layers[[i]]$aes_params$linewidth <- trend_size
+  # Cells drawn at their exact pseudotime and expression: Monocle jitters the points at random (a different figure at every
+  # render, and points below 0 expression)
+  for (i in seq_along(p$layers)) if (inherits(p$layers[[i]]$geom, "GeomPoint")) p$layers[[i]]$position <- ggplot2::position_identity()
   p <- p + ggplot2::theme_minimal(base_size = 14) +
     ggplot2::theme(plot.title = ggplot2::element_blank(), legend.position = "right",
                    legend.title = ggplot2::element_text(size = 12, face = "bold"), legend.text = ggplot2::element_text(size = 10),

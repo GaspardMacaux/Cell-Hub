@@ -99,7 +99,7 @@ preprocessRawDataset <- function(file_path, dataset_type, species,
   #   dataset_type: "snRNA_merge", "multiome_merge", or "seurat_object_merge"
   #   species: Species for mitochondrial pattern
   #   dataset_name: Name for the dataset
-  #   qc_params: List with min_features_merge, max_features_merge, max_mt_percent_merge
+  #   qc_params: List with min_features_merge, max_features_merge, max_mt_percent_merge, skip_qc
   #   normalization_method: "LogNormalize", "SCTransform", "CLR", or "RC"
   #   log_function: Function to call for logging
   # Returns:
@@ -110,11 +110,17 @@ preprocessRawDataset <- function(file_path, dataset_type, species,
                        "human" = "^MT-",
                        "rat" = "^Mt-",
                        "^mt-")
+  skip_qc <- isTRUE(qc_params$skip_qc)
   log_function(paste("Mitochondrial pattern:", mt_pattern), "info")
   log_function("QC Parameters:", "info")
-  log_function(paste("  - Min features:", qc_params$min_features_merge), "info")
-  log_function(paste("  - Max features:", qc_params$max_features_merge), "info")
-  log_function(paste("  - Max MT%:", qc_params$max_mt_percent_merge), "info")
+  # Thresholds are logged only when they are applied (hidden inputs keep their values when QC is skipped)
+  if (skip_qc) {
+    log_function("  - QC filtering: skipped (all cells kept)", "info")
+  } else {
+    log_function(paste("  - Min features:", qc_params$min_features_merge), "info")
+    log_function(paste("  - Max features:", qc_params$max_features_merge), "info")
+    log_function(paste("  - Max MT%:", qc_params$max_mt_percent_merge), "info")
+  }
   log_function(paste("  - Normalization method:", normalization_method), "info")
   seurat_object <- NULL
   temp_dir <- NULL
@@ -178,7 +184,6 @@ preprocessRawDataset <- function(file_path, dataset_type, species,
       log_function(paste("Cells loaded:", format(ncol(seurat_object), big.mark = ",")), "info")
       log_function(paste("Genes:", format(nrow(seurat_object), big.mark = ",")), "info")
       seurat_object@meta.data$integration_group <- dataset_name
-      seurat_object <- normalizeDatasetForIntegration(seurat_object, normalization_method, log_function)
     } else if (file_extension %in% c("zip", "h5", "hdf5")) {
       # Raw 10X data: Cell Ranger matrix folder in a ZIP, or Cell Ranger HDF5 file (filtered_feature_bc_matrix.h5)
       if (file_extension == "zip") {
@@ -212,26 +217,36 @@ preprocessRawDataset <- function(file_path, dataset_type, species,
       # An unfiltered matrix (raw_feature_bc_matrix) mostly holds empty droplets, removed here by min.features
       if (ncol(counts) > 500000) log_function("Unfiltered matrix detected (> 500,000 barcodes): the filtered_feature_bc_matrix is recommended", "warning")
       log_function("Creating Seurat object with initial filtering...", "info")
+      # Cells are filtered by applyQCAndPreprocessing (qc_pass_cells), so that "before QC" counts every barcode of the file: the
+      # min.features pre-filter removed the low-feature cells before the statistics (1176 instead of 1222 for the v3 demo).
+      # Unfiltered matrices (> 500,000 barcodes, mostly empty droplets) keep the pre-filter to limit memory; min.cells = 3 still
+      # removes genes detected in < 3 cells, as in the single-dataset module
+      unfiltered <- ncol(counts) > 500000
       seurat_object <- CreateSeuratObject(counts = counts, project = dataset_name,
-                                          min.cells = 3, min.features = qc_params$min_features_merge)
+                                          min.cells = 3, min.features = if (unfiltered && !skip_qc) qc_params$min_features_merge else 0)
+      if (unfiltered && !skip_qc) log_function("Unfiltered matrix: barcodes below the minimum number of genes removed before QC (not counted in the QC statistics)", "warning")
       rm(counts)
-      log_function(paste("Cells after initial filtering:", format(ncol(seurat_object), big.mark = ",")), "info")
+      log_function(paste("Cells before QC:", format(ncol(seurat_object), big.mark = ",")), "info")
       if (!is.null(temp_dir)) unlink(temp_dir, recursive = TRUE)
       seurat_object@meta.data$integration_group <- dataset_name
-      seurat_object <- normalizeDatasetForIntegration(seurat_object, normalization_method, log_function)
     } else {
       stop(paste0("Unsupported file format '.", file_extension, "' for raw data. Provide a ZIP (10X folder), H5 (Cell Ranger) or H5AD file."))
     }
     # Pre-processed objects keep their 'dataset' column (original samples); raw files get the dataset name
-    seurat_object <- applyQCAndPreprocessing(
-      seurat_object = seurat_object,
-      mt_pattern = mt_pattern,
-      qc_params = qc_params,
-      dataset_name = dataset_name,
-      is_preprocessed = TRUE,
-      keep_dataset_column = (dataset_type == "seurat_object_merge"),
-      log_function = log_function
-    )
+    run_qc <- function(obj) applyQCAndPreprocessing(seurat_object = obj, mt_pattern = mt_pattern, qc_params = qc_params, dataset_name = dataset_name,
+                                                    is_preprocessed = TRUE, keep_dataset_column = (dataset_type == "seurat_object_merge"), log_function = log_function)
+    if (dataset_type == "seurat_object_merge") {
+      seurat_object <- run_qc(seurat_object)
+    } else if (normalization_method == "SCTransform") {
+      # SCTransform: QC on the raw counts first, so that the SCT model is fitted on the kept cells only
+      # (QC after SCT computed percent.mt on the SCT-corrected counts and kept another set of cells)
+      seurat_object <- run_qc(seurat_object)
+      seurat_object <- normalizeDatasetForIntegration(seurat_object, normalization_method, log_function)
+    } else {
+      # Other methods: order of releases <= 2.0.5 kept (results unchanged); percent.mt is computed on the RNA assay
+      seurat_object <- normalizeDatasetForIntegration(seurat_object, normalization_method, log_function)
+      seurat_object <- run_qc(seurat_object)
+    }
     log_function(paste("Dataset", dataset_name, "preprocessing completed successfully"), "success")
     return(seurat_object)
   }, error = function(e) {
@@ -251,7 +266,7 @@ applyQCAndPreprocessing <- function(seurat_object, mt_pattern, qc_params,
   # Args:
   #   seurat_object: Seurat object to process
   #   mt_pattern: Mitochondrial gene pattern
-  #   qc_params: List with min_features_merge, max_features_merge, max_mt_percent_merge
+  #   qc_params: List with min_features_merge, max_features_merge, max_mt_percent_merge, skip_qc
   #   dataset_name: Dataset identifier
   #   is_preprocessed: TRUE = QC filter only (normalization done elsewhere)
   #   keep_dataset_column: keep an existing 'dataset' column (pre-processed objects with several original samples)
@@ -259,21 +274,33 @@ applyQCAndPreprocessing <- function(seurat_object, mt_pattern, qc_params,
   # Returns:
   #   QC-filtered (and, if requested, preprocessed) Seurat object
   log_function("Applying QC and preprocessing steps", "info")
+  skip_qc <- isTRUE(qc_params$skip_qc)
   seurat_object <- prepareSeuratV5ForIntegration(seurat_object)
+  n_mt <- NA_integer_
   if (!"percent.mt" %in% colnames(seurat_object@meta.data)) {
     log_function("Calculating mitochondrial percentage...", "info")
-    seurat_object[["percent.mt"]] <- PercentageFeatureSet(seurat_object, pattern = mt_pattern)
+    # Always on the raw RNA counts, whatever the default assay (SCT-corrected counts gave another percentage)
+    mt_assay <- if ("RNA" %in% names(seurat_object@assays)) "RNA" else DefaultAssay(seurat_object)
+    n_mt <- sum(grepl(mt_pattern, rownames(seurat_object[[mt_assay]])))
+    seurat_object[["percent.mt"]] <- PercentageFeatureSet(seurat_object, pattern = mt_pattern, assay = mt_assay)
+    # No gene matches the pattern of the selected species: percent.mt is 0 everywhere and the MT filter does nothing
+    if (n_mt == 0) log_function(sprintf("No mitochondrial gene matches '%s' in dataset %s: percent.mt is 0 for every cell and the MT filter has no effect. Check the species.", mt_pattern, dataset_name), "warning")
   }
   pre_filter_cells <- ncol(seurat_object)
   log_function(paste("Pre-QC cell count:", format(pre_filter_cells, big.mark = ",")), "info")
-  # QC filters from the UI parameters (same rule as the single-dataset module: qc_pass_cells)
-  log_function("Applying QC filters...", "info")
   md <- seurat_object@meta.data
   qc_before <- list(median_genes = round(stats::median(md$nFeature_RNA, na.rm = TRUE)), median_counts = round(stats::median(md$nCount_RNA, na.rm = TRUE)),
                     median_mt = round(stats::median(md$percent.mt, na.rm = TRUE), 2))
-  keep <- qc_pass_cells(md, qc_params$min_features_merge, qc_params$max_features_merge, qc_params$max_mt_percent_merge)
-  if (!any(keep)) stop(paste("No cells remain after QC filtering for dataset", dataset_name, "- consider relaxing QC parameters"))
-  seurat_object <- subset(seurat_object, cells = colnames(seurat_object)[keep])
+  if (skip_qc) {
+    # Datasets already filtered upstream: every cell is kept
+    log_function("QC filtering skipped (option checked): all cells kept", "info")
+  } else {
+    # QC filters from the UI parameters (same rule as the single-dataset module: qc_pass_cells)
+    log_function("Applying QC filters...", "info")
+    keep <- qc_pass_cells(md, qc_params$min_features_merge, qc_params$max_features_merge, qc_params$max_mt_percent_merge)
+    if (!any(keep)) stop(paste("No cells remain after QC filtering for dataset", dataset_name, "- consider relaxing QC parameters"))
+    seurat_object <- subset(seurat_object, cells = colnames(seurat_object)[keep])
+  }
   post_filter_cells <- ncol(seurat_object)
   log_function(paste("Post-QC cell count:", format(post_filter_cells, big.mark = ",")), "success")
   log_function(paste("Retained:", round(post_filter_cells / pre_filter_cells * 100, 2), "% of cells"), "success")
@@ -300,16 +327,20 @@ applyQCAndPreprocessing <- function(seurat_object, mt_pattern, qc_params,
     seurat_object$dataset <- dataset_name
     seurat_object$orig.ident <- dataset_name
   }
-  # Thresholds and statistics of this QC run, read by build_merge_qc_stats() before the datasets are merged (merge() drops @misc)
-  seurat_object@misc$qc_params <- list(min_features = qc_params$min_features_merge, max_features = qc_params$max_features_merge,
-                                       max_mt_percent = qc_params$max_mt_percent_merge, n_before = pre_filter_cells, n_after = post_filter_cells,
+  # Thresholds and statistics of this QC run, read by build_merge_qc_stats() before the datasets are merged (merge() drops @misc);
+  # thresholds are NA when QC was skipped (none applied)
+  seurat_object@misc$qc_params <- list(min_features = if (skip_qc) NA else qc_params$min_features_merge,
+                                       max_features = if (skip_qc) NA else qc_params$max_features_merge,
+                                       max_mt_percent = if (skip_qc) NA else qc_params$max_mt_percent_merge,
+                                       qc_skipped = skip_qc, n_before = pre_filter_cells, n_after = post_filter_cells,
                                        median_genes_before = qc_before$median_genes, median_counts_before = qc_before$median_counts,
-                                       median_mt_before = qc_before$median_mt)
+                                       median_mt_before = qc_before$median_mt, n_mt_genes = n_mt)
   if ("nFeature_RNA" %in% colnames(seurat_object@meta.data)) log_function(paste("Median features/cell:", round(median(seurat_object$nFeature_RNA))), "info")
   if ("nCount_RNA" %in% colnames(seurat_object@meta.data)) log_function(paste("Median UMI/cell:", round(median(seurat_object$nCount_RNA))), "info")
   if ("percent.mt" %in% colnames(seurat_object@meta.data)) log_function(paste("Median MT%:", round(median(seurat_object$percent.mt), 2), "%"), "info")
   return(seurat_object)
 }
+
 ############################## Batch Processing Function ##############################
 
 processDatasetsForIntegration <- function(file_inputs, dataset_types, dataset_names, 
@@ -504,6 +535,8 @@ performSimpleMerge <- function(seurat_list, dataset_names = NULL, compute_reduct
   #   Merged Seurat object with preserved cluster and dataset information (+ reductions when compute_reductions = TRUE)
   
   message("Starting simple merge without integration")
+  # Method chosen at loading, applied again to the merged object (it was always LogNormalized)
+  norm_method <- mergedNormalizationMethod(seurat_list)
   
   if (is.null(dataset_names)) {
     message("Auto-detecting dataset names...")
@@ -642,6 +675,8 @@ performSimpleMerge <- function(seurat_list, dataset_names = NULL, compute_reduct
       message("✓ Layers slot found, joining layers...")
       tryCatch({
         for (assay_name in names(merged_object@assays)) {
+          # Only Seurat v5 assays have layers: the SCT assay (SCTAssay) stopped the loop with a console warning
+          if (!inherits(merged_object[[assay_name]], "Assay5")) next
           assay_layers <- names(merged_object[[assay_name]]@layers)
           if (length(assay_layers) > 1) {
             message(paste("  Joining", length(assay_layers), "layers in", assay_name, "assay"))
@@ -709,8 +744,8 @@ performSimpleMerge <- function(seurat_list, dataset_names = NULL, compute_reduct
   
   DefaultAssay(merged_object) <- "RNA"
   
-  message("  [1/5] Normalizing...")
-  merged_object <- NormalizeData(merged_object, verbose = FALSE)
+  message("  [1/5] Normalizing (", norm_method, ")...")
+  merged_object <- NormalizeData(merged_object, normalization.method = norm_method, verbose = FALSE)
   
   message("  [2/5] Finding variable features...")
   merged_object <- FindVariableFeatures(merged_object, 
@@ -753,6 +788,38 @@ performSimpleMerge <- function(seurat_list, dataset_names = NULL, compute_reduct
   return(merged_object)
 }
 
+sctMergedVariableFeatures <- function(seurat_object, nfeatures = 3000) {
+  # Variable features of a merged SCT assay (one SCT model per dataset): merge() leaves the assay without variable features, so
+  # the PCA on SCT had no feature. Each model ranks its genes by residual variance; genes selected by more models come first,
+  # then by median rank (same rule as SelectIntegrationFeatures). Returns character(0) when the assay has no SCT model
+  if (!"SCT" %in% names(seurat_object@assays)) return(character(0))
+  models <- tryCatch(slot(seurat_object[["SCT"]], "SCTModel.list"), error = function(e) list())
+  if (length(models) == 0) return(character(0))
+  genes <- rownames(seurat_object[["SCT"]])
+  ranked <- lapply(models, function(m) {
+    fa <- tryCatch(m@feature.attributes, error = function(e) NULL)
+    if (is.null(fa) || !"residual_variance" %in% colnames(fa)) return(character(0))
+    fa <- fa[rownames(fa) %in% genes & !is.na(fa$residual_variance), , drop = FALSE]
+    head(rownames(fa)[order(fa$residual_variance, decreasing = TRUE)], nfeatures)
+  })
+  candidates <- unique(unlist(ranked))
+  if (length(candidates) == 0) return(character(0))
+  n_models <- vapply(candidates, function(g) sum(vapply(ranked, function(r) g %in% r, logical(1))), numeric(1))
+  median_rank <- vapply(candidates, function(g) stats::median(unlist(lapply(ranked, function(r) match(g, r))), na.rm = TRUE), numeric(1))
+  head(candidates[order(-n_models, median_rank)], nfeatures)
+}
+
+mergedNormalizationMethod <- function(seurat_list) {
+  # Normalization method chosen at loading (LogNormalize, CLR or RC), read from the NormalizeData command of each dataset, so that
+  # the merged object is normalized again with the same method (it was always LogNormalized). SCTransform datasets keep
+  # LogNormalize on their RNA assay; datasets normalized with different methods fall back to LogNormalize
+  methods <- unique(vapply(seurat_list, function(o) {
+    m <- tryCatch(extract_applied_params(o)$normalization_method, error = function(e) "N/A")
+    if (is.null(m) || length(m) == 0 || !m[1] %in% c("LogNormalize", "CLR", "RC")) "LogNormalize" else m[1]
+  }, character(1)))
+  if (length(methods) == 1) methods else "LogNormalize"
+}
+
 performHarmonyIntegration <- function(seurat_list, harmony_vars = "dataset", 
                                       harmony_dims = 30) {
   # Harmony integration: merge, log-normalize, scale variable features, PCA, then Harmony on the batch variable(s)
@@ -766,11 +833,13 @@ performHarmonyIntegration <- function(seurat_list, harmony_vars = "dataset",
   message(paste("Starting Harmony with", n_datasets, "datasets"))
   gc()
   message("Step 1/3: Merging datasets")
+  # Method chosen at loading, applied again to the merged object (it was always LogNormalized)
+  norm_method <- mergedNormalizationMethod(seurat_list)
   merged_object <- performSimpleMerge(seurat_list, compute_reductions = FALSE)
   rm(seurat_list)
   gc()
   message("Step 2/3: Normalizing and preprocessing")
-  merged_object <- NormalizeData(merged_object, verbose = FALSE)
+  merged_object <- NormalizeData(merged_object, normalization.method = norm_method, verbose = FALSE)
   n_cells <- ncol(merged_object)
   # Fewer variable features on very large datasets to limit the memory used by ScaleData
   n_features <- if (n_cells > 150000) 2000 else if (n_cells > 100000) 2500 else 3000
@@ -909,12 +978,19 @@ extractQCParams <- function(input) {
   # Args:
   #   input: Shiny input object
   # Returns:
-  #   List of QC parameters
-  
+  #   List of QC parameters (skip_qc = TRUE keeps every cell)
+  skip_qc <- isTRUE(input$skip_qc_merge)
+  if (skip_qc) return(list(min_features_merge = input$min_features_merge, max_features_merge = input$max_features_merge,
+                           max_mt_percent_merge = input$max_mt_percent_merge, skip_qc = TRUE))
+  # Thresholds checked before any processing: letters or an empty field gave "missing value where TRUE/FALSE needed"
+  min_f <- check_number(input$min_features_merge, "Min features/cell", 0, 1e6, integer = TRUE)
+  max_f <- check_number(input$max_features_merge, "Max features/cell", 0, 1e6, integer = TRUE)
+  if (max_f <= min_f) stop("Max features/cell must be above Min features/cell", call. = FALSE)
   return(list(
-    min_features_merge = input$min_features_merge,
-    max_features_merge = input$max_features_merge,
-    max_mt_percent_merge = input$max_mt_percent_merge
+    min_features_merge = min_f,
+    max_features_merge = max_f,
+    max_mt_percent_merge = check_number(input$max_mt_percent_merge, "Max MT %", 0, 100),
+    skip_qc = FALSE
   ))
 }
 
@@ -1142,13 +1218,15 @@ performFastMNNIntegration <- function(seurat_list, mnn_dims = 50, mnn_k = 20) {
   gc()
   
   message("Step 1/4: Merging datasets")
+  # Method chosen at loading, applied again to the merged object (it was always LogNormalized)
+  norm_method <- mergedNormalizationMethod(seurat_list)
   merged_object <- performSimpleMerge(seurat_list, compute_reductions = FALSE)
   
   rm(seurat_list)
   gc()
   
   message("Step 2/4: Log-normalizing merged object")
-  merged_object <- NormalizeData(merged_object, verbose = FALSE)
+  merged_object <- NormalizeData(merged_object, normalization.method = norm_method, verbose = FALSE)
   
   n_cells <- ncol(merged_object)
   n_features <- if (n_cells > 150000) {
@@ -1241,6 +1319,8 @@ performRPCAIntegration <- function(seurat_list, rpca_dims = 30, k_anchor = 5) {
   message(paste("Starting RPCA with", n_datasets, "datasets"))
   gc()
   message("Step 1/4: Merging datasets")
+  # Method chosen at loading, applied again to the merged object (it was always LogNormalized)
+  norm_method <- mergedNormalizationMethod(seurat_list)
   merged_object <- performSimpleMerge(seurat_list, compute_reductions = FALSE)
   rm(seurat_list)
   gc()
@@ -1256,7 +1336,7 @@ performRPCAIntegration <- function(seurat_list, rpca_dims = 30, k_anchor = 5) {
   # Objects saved in the v3 format have an Assay that cannot be split into layers
   if (!inherits(merged_object[["RNA"]], "Assay5")) merged_object[["RNA"]] <- as(merged_object[["RNA"]], "Assay5")
   merged_object[["RNA"]] <- split(merged_object[["RNA"]], f = batch_vec)
-  merged_object <- NormalizeData(merged_object, verbose = FALSE)
+  merged_object <- NormalizeData(merged_object, normalization.method = norm_method, verbose = FALSE)
   n_cells <- ncol(merged_object)
   # Fewer variable features on very large datasets to limit the memory used by ScaleData
   n_features <- if (n_cells > 150000) 2000 else if (n_cells > 100000) 2500 else 3000
@@ -1348,9 +1428,20 @@ applyDatasetNamesFromInputs <- function(seurat_objects_rv, num_datasets, input) 
     n_samples <- if ("dataset" %in% colnames(obj@meta.data)) length(unique(stats::na.omit(as.character(obj@meta.data$dataset)))) else 0
     single_sample <- !"integration_level" %in% colnames(obj@meta.data) || n_samples <= 1
     if (single_sample) {
+      old_name <- obj@project.name
       obj@meta.data$dataset <- final_names[k]
-      obj@meta.data$orig.ident <- factor(final_names[k])
+      # orig.ident holding several samples (donors of an object merged in R, which has no dataset column) is kept: it was
+      # replaced by the dataset name and the donors were lost as replicates and batches
+      n_orig <- length(unique(stats::na.omit(as.character(obj@meta.data$orig.ident))))
+      if (n_orig <= 1) obj@meta.data$orig.ident <- factor(final_names[k])
+      else message(sprintf("Dataset %d: orig.ident kept (%d samples)", loaded[k], n_orig))
       obj@project.name <- final_names[k]
+      # A dataset without clusters has one identity, the placeholder name given at loading: it is copied into
+      # cluster_name_only / original_clusters at integration, so it takes the final name too (clusters are left untouched)
+      ident_levels <- levels(droplevels(SeuratObject::Idents(obj)))
+      if (length(ident_levels) == 1 && ident_levels %in% c(old_name, paste0("Dataset_", loaded[k]), "SeuratProject")) {
+        SeuratObject::Idents(obj) <- factor(rep(final_names[k], ncol(obj)), levels = final_names[k])
+      }
     }
     seurat_objects_rv[[obj_key]] <- obj
     message(sprintf("Dataset %d -> integration_group%s: %s", loaded[k], if (single_sample) " and dataset" else "", final_names[k]))

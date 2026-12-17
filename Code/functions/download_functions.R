@@ -1,33 +1,80 @@
 # download_functions.R
 
-generateFileName <- function(object_name = "Dataset", plot_name = NULL, file_type = "pdf") {
-  # Generate standardized file name for downloads
+generateFileName <- function(object_name = "Dataset", plot_name = NULL, file_type = "pdf", max_bytes = 120) {
+  # Generate a standardized, length-capped file name for downloads
   # Args:
   #   object_name: Name of the dataset/object
-  #   plot_name: Name of the plot (optional)
+  #   plot_name: Name of the plot or table (optional; may contain a gene list)
   #   file_type: File extension (pdf, png, tiff, csv, rds, etc.)
+  #   max_bytes: Maximum length of the full name. Names built from long gene lists exceeded the 255-byte limit
+  #              of Linux/macOS file systems (143 on eCryptfs home folders) and the browser dropped the download
   # Returns:
-  #   Formatted file name with timestamp
-  
-  # Clean object name (remove special characters)
-  clean_object_name <- gsub("[^A-Za-z0-9_-]", "_", object_name)
-  
-  # Create base name
-  if (!is.null(plot_name)) {
-    clean_plot_name <- gsub("[^A-Za-z0-9_-]", "_", plot_name)
-    base_name <- paste(clean_object_name, clean_plot_name, sep = "_")
-  } else {
-    base_name <- clean_object_name
+  #   "<object>_<plot>_<YYYYmmdd_HHMMSS>.<ext>"; when too long, the plot part is cut at the last "_" that fits and ends with "_etc"
+  # Accents transliterated first (é -> e) when the platform can; perl = TRUE keeps [A-Za-z] ASCII-only whatever the locale,
+  # so one character = one byte below
+  clean <- function(x) {
+    ascii <- suppressWarnings(iconv(x, from = "UTF-8", to = "ASCII//TRANSLIT", sub = "_"))
+    if (!is.na(ascii)) x <- ascii
+    gsub("_+", "_", gsub("[^A-Za-z0-9_-]", "_", x, perl = TRUE))
   }
-  
-  # Add timestamp
-  timestamp <- format(Sys.time(), "%Y%m%d_%H%M%S")
-  file_name <- paste(base_name, timestamp, sep = "_")
-  
-  # Add extension
-  final_name <- paste0(file_name, ".", file_type)
-  
-  return(final_name)
+  first_or <- function(x, default) if (length(x) == 0 || is.na(x[1]) || !nzchar(trimws(x[1]))) default else as.character(x[1])
+  clean_object_name <- substr(clean(first_or(object_name, "Dataset")), 1, 40)
+  clean_plot_name <- clean(first_or(plot_name, ""))
+  clean_ext <- tolower(gsub("[^A-Za-z0-9]", "", first_or(file_type, "pdf"), perl = TRUE))
+  if (!nzchar(clean_ext)) clean_ext <- "pdf"
+  base_name <- gsub("_+", "_", if (nzchar(clean_plot_name)) paste(clean_object_name, clean_plot_name, sep = "_") else clean_object_name)
+  # Timestamp and extension are always kept whole; only the object/plot part is shortened
+  suffix <- paste0("_", format(Sys.time(), "%Y%m%d_%H%M%S"), ".", clean_ext)
+  room <- max_bytes - nchar(suffix)
+  if (nchar(base_name) > room) {
+    cut_name <- substr(base_name, 1, room - 4)
+    last_sep <- max(gregexpr("_", cut_name, fixed = TRUE)[[1]])
+    # Cut on a gene boundary when the separator lies after the object name, so no gene name is left half-written
+    if (last_sep > nchar(clean_object_name) + 1) cut_name <- substr(cut_name, 1, last_sep - 1)
+    base_name <- paste0(sub("_+$", "", cut_name), "_etc")
+  }
+  paste0(base_name, suffix)
+}
+
+
+# Resolution of a raster export read from a user field. A negative value makes the PNG device crash R (segfault, every
+# session lost) and 0 writes an empty file, so anything outside min_dpi-max_dpi stops the download with a message.
+checked_export_dpi <- function(dpi, min_dpi = 72, max_dpi = 1200, notify = FALSE) {
+  # notify = TRUE also shows the message in the interface: called directly in a downloadHandler content function,
+  # the error only reached the R console and the browser cancelled the download without any message
+  value <- suppressWarnings(as.numeric(dpi))
+  if (length(value) == 0 || is.na(value[1]) || !is.finite(value[1]) || value[1] < min_dpi || value[1] > max_dpi) {
+    shown <- if (length(dpi) == 0 || is.na(dpi[1]) || !nzchar(as.character(dpi[1]))) "empty" else as.character(dpi[1])
+    msg <- sprintf("Resolution must be between %d and %d dpi (value entered: %s)", min_dpi, max_dpi, shown)
+    if (isTRUE(notify) && !is.null(shiny::getDefaultReactiveDomain())) shiny::showNotification(msg, type = "error", duration = 8)
+    stop(msg, call. = FALSE)
+  }
+  return(value[1])
+}
+
+# Raster exports larger than max_px on one side fail in the graphics device (ragg refuses 50,000 px and may crash R):
+# the download stops with the pixel size and what to reduce
+check_export_pixels <- function(width_in, height_in, dpi, max_px = 50000) {
+  px <- c(width_in, height_in) * dpi
+  if (any(!is.finite(px)) || any(px <= 0)) stop("Invalid export size", call. = FALSE)
+  if (max(px) > max_px) {
+    stop(sprintf("Export too large: %d x %d pixels (limit %d per side). Lower the resolution or plot fewer genes, or export as PDF/SVG.",
+                 round(px[1]), round(px[2]), max_px), call. = FALSE)
+  }
+  return(invisible(TRUE))
+}
+
+summarizeGenesForFileName <- function(genes, max_genes = 4) {
+  # Short gene label for download file names: the first genes, then the number of the others
+  # Args:
+  #   genes: Character vector of gene names (e.g. the output of parse_gene_tokens)
+  #   max_genes: Number of gene names written in full
+  # Returns:
+  #   "Myod1_Myog_Pax7_Des_plus55genes", "Myod1_Myog", or "nogenes"
+  genes <- genes[!is.na(genes) & nzchar(genes)]
+  if (length(genes) == 0) return("nogenes")
+  if (length(genes) <= max_genes) return(paste(genes, collapse = "_"))
+  paste0(paste(genes[seq_len(max_genes)], collapse = "_"), "_plus", length(genes) - max_genes, "genes")
 }
 
 downloadPlot <- function(plot_object, object_name, plot_name, file_type = "pdf", 
@@ -438,7 +485,12 @@ createDownloadHandler <- function(reactive_data, object_name_reactive, data_name
           dpi <- if (!is.null(plot_params$dpi)) {
             if (is.reactive(plot_params$dpi)) plot_params$dpi() else plot_params$dpi
           } else 300
-          
+          # Raster resolution and size checked before any device opens: a negative resolution crashes R in the PNG device
+          if (tolower(file_type) %in% c("png", "tiff", "tif", "jpeg", "jpg")) {
+            dpi <- checked_export_dpi(dpi)
+            check_export_pixels(width, height, dpi)
+          }
+
           # Map file type to proper device name
           device_name <- switch(tolower(file_type),
                                 "pdf" = "pdf",
@@ -467,13 +519,17 @@ createDownloadHandler <- function(reactive_data, object_name_reactive, data_name
             grid.draw(data)
             dev.off()
           } else {
-            # For regular ggplots, use ggsave with corrected device name
+            # Layers jittered at drawing time (Seurat VlnPlot points) must give the same file at every export
+            set.seed(42)
+            # For regular ggplots, use ggsave with corrected device name. limitsize = FALSE: ggsave refuses 50 inches or more,
+            # which broke tall heatmaps of many genes; raster sizes are checked in pixels above, vector sizes are capped here
             if (device_name %in% c("png", "tiff", "jpeg")) {
               ggsave(file, plot = data, device = device_name,
-                     width = width, height = height, dpi = dpi, units = "in")
+                     width = width, height = height, dpi = dpi, units = "in", limitsize = FALSE)
             } else {
+              if (max(width, height) > 200) stop(sprintf("Export too large: %.0f x %.0f inches (limit 200)", width, height), call. = FALSE)
               ggsave(file, plot = data, device = device_name,
-                     width = width, height = height, units = "in")
+                     width = width, height = height, units = "in", limitsize = FALSE)
             }
           }
           
@@ -529,6 +585,8 @@ createDownloadHandler <- function(reactive_data, object_name_reactive, data_name
         log_name <- tryCatch(isolate(if (is.reactive(data_name)) data_name() else data_name), error = function(e2) "unknown")
         message("ERROR in download content function [", log_name, "]: ", msg)
         showNotification(paste("Download failed:", msg), type = if (no_data) "warning" else "error", duration = 8)
+        # Re-raised so the browser cancels the download: a device opened before the error would otherwise leave an empty file
+        stop(msg, call. = FALSE)
       })
     }
   )
@@ -594,12 +652,24 @@ generate_pdf_report <- function(params_df, output_file, module = c("single", "mu
 # result: NULL, FALSE, an empty table or list, a req() / validate() failure or any error mean "nothing to download yet".
 # The "disabled" class is set too: on a download link (<a class="btn">) it is the class, not the attribute, that blocks the click.
 bind_download_state <- function(id, available) {
-  observe({
+  apply_state <- function() {
     ok <- tryCatch({
       x <- available()
       !is.null(x) && !isFALSE(x) && !(is.data.frame(x) && nrow(x) == 0) && !(is.list(x) && !is.data.frame(x) && length(x) == 0)
     }, error = function(e) FALSE)
     shinyjs::toggleState(id, condition = ok)
     shinyjs::toggleCssClass(id, "disabled", condition = !ok)
-  })
+  }
+  observe(apply_state())
+  # Shiny enables a download link when its output is bound, which can undo the first toggle (enrichment buttons stayed
+  # enabled before any result): the state is applied once more after the first flush
+  session <- shiny::getDefaultReactiveDomain()
+  if (!is.null(session)) session$onFlushed(function() shiny::withReactiveDomain(session, shiny::isolate(apply_state())), once = TRUE)
+}
+
+# Stops a download with a visible message when its result does not exist yet (req() cancelled it without any message)
+stop_if_no_result <- function(available, message_text) {
+  if (isTRUE(available)) return(invisible(TRUE))
+  shiny::showNotification(message_text, type = "warning", duration = 8)
+  stop(message_text, call. = FALSE)
 }

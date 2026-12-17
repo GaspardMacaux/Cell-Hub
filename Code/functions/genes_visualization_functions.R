@@ -4,6 +4,32 @@
 ############################## Gene input validation ##############################
 # Split a gene text field into unique tokens (pure function, no Shiny code).
 # Separators: comma, semicolon, space, tab or new line (lists pasted from Excel work as is).
+# Input id suffix of a per-gene field (co-expression thresholds): the gene token, not its position in the list
+coexpr_token_id <- function(token) paste0("g_", gsub("[^A-Za-z0-9]", "_", toupper(trimws(token))))
+
+# Cluster names typed as a comma-separated list: names that hold commas themselves (Cell Ontology names such as
+# "CD4-positive, alpha-beta T cell") were cut into pieces and dropped silently. Pieces are joined back while they form the
+# start of a known name. Returns list(clusters, unknown)
+parse_cluster_list <- function(text, valid) {
+  tokens <- trimws(unlist(strsplit(text %||% "", ",")))
+  tokens <- tokens[nzchar(tokens)]
+  valid <- as.character(valid); out <- character(0); unknown <- character(0); i <- 1
+  while (i <= length(tokens)) {
+    best <- NA_integer_; current <- tokens[i]
+    if (current %in% valid) best <- i
+    j <- i
+    while (j < length(tokens)) {
+      candidate <- paste(c(current, tokens[(j + 1)]), collapse = ", ")
+      if (!any(startsWith(valid, candidate))) break
+      current <- candidate; j <- j + 1
+      if (current %in% valid) best <- j
+    }
+    if (!is.na(best)) { out <- c(out, paste(tokens[i:best], collapse = ", ")); i <- best + 1 }
+    else { unknown <- c(unknown, tokens[i]); i <- i + 1 }
+  }
+  list(clusters = unique(out), unknown = unknown)
+}
+
 parse_gene_tokens <- function(gene_text) {
   gene_text <- gene_text[!is.na(gene_text)]
   if (length(gene_text) == 0) return(character(0))
@@ -75,12 +101,9 @@ createManualVlnPlot <- function(seurat_object,
   #   ggplot object
   
   # Fetch data
-  if(group_by == "ident") {
-    plot_data <- FetchData(seurat_object, vars = c(genes, "ident"))
-  } else {
-    plot_data <- FetchData(seurat_object, vars = c(genes, group_by))
-    colnames(plot_data)[colnames(plot_data) == group_by] <- "ident"
-  }
+  # Grouping column read from the metadata when it exists (FetchData reads "ident" as the active identities)
+  plot_data <- FetchData(seurat_object, vars = genes)
+  plot_data$ident <- if (group_by != "ident" && group_by %in% colnames(seurat_object@meta.data)) seurat_object@meta.data[rownames(plot_data), group_by] else Idents(seurat_object)[rownames(plot_data)]
   
   # Handle multiple genes
   if(length(genes) > 1) {
@@ -108,7 +131,7 @@ createManualVlnPlot <- function(seurat_object,
     
     # Add points if requested
     if(pt_size > 0) {
-      plot <- plot + geom_jitter(height = 0, width = 0.2, alpha = 0.5, size = pt_size)
+      plot <- plot + geom_point(position = position_jitter(width = 0.2, height = 0, seed = 42), alpha = 0.5, size = pt_size)
     }
     
   } else {
@@ -129,7 +152,7 @@ createManualVlnPlot <- function(seurat_object,
     
     # Add points if requested
     if(pt_size > 0) {
-      plot <- plot + geom_jitter(height = 0, width = 0.2, alpha = 0.5, size = pt_size)
+      plot <- plot + geom_point(position = position_jitter(width = 0.2, height = 0, seed = 42), alpha = 0.5, size = pt_size)
     }
   }
   
@@ -194,7 +217,7 @@ createManualVlnPlotMultiple <- function(seurat_object,
       
       # Add points if requested
       if(pt_size > 0) {
-        p <- p + geom_jitter(height = 0, width = 0.2, alpha = 0.5, size = pt_size)
+        p <- p + geom_point(position = position_jitter(width = 0.2, height = 0, seed = 42), alpha = 0.5, size = pt_size)
       }
       
       # Apply options - ONLY if explicitly requested
@@ -231,7 +254,7 @@ createManualVlnPlotMultiple <- function(seurat_object,
     
     # Add points if requested
     if(pt_size > 0) {
-      plot <- plot + geom_jitter(height = 0, width = 0.2, alpha = 0.5, size = pt_size)
+      plot <- plot + geom_point(position = position_jitter(width = 0.2, height = 0, seed = 42), alpha = 0.5, size = pt_size)
     }
     
     # Apply options - ONLY if explicitly requested
@@ -254,6 +277,27 @@ createManualVlnPlotMultiple <- function(seurat_object,
 }
 
 ############################## Manual RidgePlot Function ##############################
+
+# FeaturePlot cutoff from a selector or text field: a quantile ("q10", kept as text for Seurat) or a number.
+# Empty, "NA" or "None" (the "no cutoff" choice is the string "NA") and unreadable text give the default without the
+# "NAs introduced by coercion" warning
+parse_feature_cutoff <- function(value, default) {
+  if (is.null(value) || length(value) == 0 || is.na(value[1])) return(default)
+  value <- trimws(as.character(value[1]))
+  if (!nzchar(value) || toupper(value) %in% c("NA", "NONE")) return(default)
+  if (grepl("^q[0-9]+(\\.[0-9]+)?$", value)) return(value)
+  number <- suppressWarnings(as.numeric(value))
+  if (is.na(number)) return(default)
+  return(number)
+}
+
+# Ridge plot grid: genes in up to 3 columns. A single column of stacked facets left about 30 px per gene on screen
+# with 15 genes, so the densities were invisible
+ridge_grid <- function(n_genes, max_cols = 3) {
+  n_genes <- max(1L, as.integer(n_genes))
+  ncol <- min(max_cols, n_genes)
+  return(list(ncol = ncol, nrow = ceiling(n_genes / ncol)))
+}
 
 createManualRidgePlot <- function(seurat_object,
                                   genes,
@@ -282,12 +326,9 @@ createManualRidgePlot <- function(seurat_object,
   }
   
   # Fetch data
-  if(group_by == "ident") {
-    plot_data <- FetchData(seurat_object, vars = c(genes, "ident"))
-  } else {
-    plot_data <- FetchData(seurat_object, vars = c(genes, group_by))
-    colnames(plot_data)[colnames(plot_data) == group_by] <- "ident"
-  }
+  # Grouping column read from the metadata when it exists (FetchData reads "ident" as the active identities)
+  plot_data <- FetchData(seurat_object, vars = genes)
+  plot_data$ident <- if (group_by != "ident" && group_by %in% colnames(seurat_object@meta.data)) seurat_object@meta.data[rownames(plot_data), group_by] else Idents(seurat_object)[rownames(plot_data)]
   
   # Handle multiple genes
   if(length(genes) > 1) {
@@ -300,7 +341,7 @@ createManualRidgePlot <- function(seurat_object,
     
     plot <- ggplot(plot_data_long, aes(x = expression, y = ident, fill = ident)) +
       ggridges::geom_density_ridges(scale = 1) +
-      facet_wrap(~gene, scales = "free_x", ncol = 1) +
+      facet_wrap(~gene, scales = "free_x", ncol = ridge_grid(length(genes))$ncol) +
       labs(x = "Expression Level", y = NULL) +
       theme_classic() +
       theme(
@@ -343,6 +384,10 @@ createManualRidgePlot <- function(seurat_object,
     plot <- plot + theme(legend.position = "none")
   }
   
+  # Grid size read by the servers to size the plot on screen and in exports
+  grid <- ridge_grid(length(genes))
+  attr(plot, "n_rows") <- grid$nrow
+  attr(plot, "n_cols") <- grid$ncol
   return(plot)
 }
 
@@ -369,8 +414,11 @@ createManualRidgePlotMultiple <- function(seurat_object,
     stop("ggridges package is required for RidgePlot. Please install it.")
   }
   
-  # Fetch data
-  plot_data <- FetchData(seurat_object, vars = c(genes, group_by))
+  # Fetch data. The grouping column is read from the metadata under a private name: a column called "ident" was read by
+  # FetchData as the active identities, and one called "gene" collided with the gene column of the long table (empty error)
+  plot_data <- FetchData(seurat_object, vars = genes)
+  plot_data$.cellhub_group <- if (group_by %in% colnames(seurat_object@meta.data)) seurat_object@meta.data[rownames(plot_data), group_by] else FetchData(seurat_object, vars = group_by)[[1]]
+  group_label <- group_by; group_by <- ".cellhub_group"
   
   # Handle multiple genes
   if(length(genes) > 1) {
@@ -381,9 +429,9 @@ createManualRidgePlotMultiple <- function(seurat_object,
       values_to = "expression"
     )
     
-    plot <- ggplot(plot_data_long, aes(x = expression, y = .data[[group_by]], fill = .data[[group_by]])) +
+    plot <- ggplot(plot_data_long, aes(x = expression, y = .data[[group_by]], fill = .data[[group_by]])) + labs(fill = group_label) +
       ggridges::geom_density_ridges(scale = 1) +
-      facet_wrap(~gene, scales = "free_x", ncol = 1) +
+      facet_wrap(~gene, scales = "free_x", ncol = ridge_grid(length(genes))$ncol) +
       labs(x = "Expression Level", y = NULL) +
       theme_classic()
     
@@ -409,6 +457,10 @@ createManualRidgePlotMultiple <- function(seurat_object,
     plot <- plot + theme(legend.position = "none")
   }
   
+  # Grid size read by the servers to size the plot on screen and in exports
+  grid <- ridge_grid(length(genes))
+  attr(plot, "n_rows") <- grid$nrow
+  attr(plot, "n_cols") <- grid$ncol
   return(plot)
 }
 
@@ -491,7 +543,8 @@ create_dotplot <- function(seurat_object,
                            rotate_axis = TRUE,
                            axis_text_size = 12,
                            title_text_size = 14,
-                           axis_line_width = 1) {
+                           axis_line_width = 1,
+                           flip_axes = FALSE) {
   DefaultAssay(seurat_object) <- assay
   # Rule #1: merged Seurat v5 objects must have joined layers before DotPlot
   if (inherits(seurat_object[[assay]], "Assay5") && length(Layers(seurat_object[[assay]], search = "data")) > 1) {
@@ -533,7 +586,11 @@ create_dotplot <- function(seurat_object,
   }
   if (has_split) {
     dot_data$y_axis <- factor(combo_map$group[match(as.character(dot_data$id), combo_map$id)], levels = levels(group_vec))
-    dot_data$split_group <- factor(combo_map$split[match(as.character(dot_data$id), combo_map$id)], levels = levels(split_vec))
+    # Split levels stacked inside each group: first level on top (discrete y draws bottom-up, hence rev) or on the left when flipped
+    dot_data$split_group <- factor(combo_map$split[match(as.character(dot_data$id), combo_map$id)],
+                                   levels = if (flip_axes) levels(split_vec) else rev(levels(split_vec)))
+    # Flipped layout: first gene on top
+    if (flip_axes) dot_data$features.plot <- factor(dot_data$features.plot, levels = rev(levels(dot_data$features.plot)))
   } else {
     dot_data$y_axis <- dot_data$id
   }
@@ -553,12 +610,19 @@ create_dotplot <- function(seurat_object,
                         "Greens"   = scale_color_distiller(palette = "Greens",   direction = 1,  name = legend_title),
                         # default: Seurat's lightgrey-to-blue gradient
                         scale_color_gradient(low = "lightgrey", high = "blue", name = legend_title))
+  # Aesthetic mapping depends on split and orientation; split layouts are built natively instead of coord_flip()
+  mapping <- if (has_split && flip_axes) aes(x = split_group, y = features.plot, color = avg.exp.scaled, size = pct.exp)
+             else if (has_split) aes(x = features.plot, y = split_group, color = avg.exp.scaled, size = pct.exp)
+             else aes(x = features.plot, y = y_axis, color = avg.exp.scaled, size = pct.exp)
+  axis_labels <- if (has_split && flip_axes) labs(x = split_by, y = "Features")
+                 else if (has_split) labs(x = "Features", y = split_by)
+                 else labs(x = "Features", y = "Identity")
   # Dot radius mapped on a fixed 0-100% range so dot sizes are comparable across figures
-  plot <- ggplot(dot_data, aes(x = features.plot, y = y_axis, color = avg.exp.scaled, size = pct.exp)) +
+  plot <- ggplot(dot_data, mapping) +
     geom_point() +
     color_scale +
     scale_radius(range = c(0, dot_scale), limits = c(0, 100), name = "% expressing") +
-    labs(x = "Features", y = if (has_split) "Group" else "Identity") +
+    axis_labels +
     cowplot::theme_cowplot() +
     theme(axis.text.x  = element_text(angle = if (rotate_axis) 45 else 0, hjust = if (rotate_axis) 1 else 0.5, size = axis_text_size),
           axis.text.y  = element_text(size = axis_text_size),
@@ -567,13 +631,20 @@ create_dotplot <- function(seurat_object,
           legend.text  = element_text(size = axis_text_size),
           axis.line    = element_line(linewidth = axis_line_width),
           axis.ticks   = element_line(linewidth = axis_line_width))
-  # One panel per split level; fixed scales keep coord_flip() compatible
   if (has_split) {
-    plot <- plot + facet_wrap(~ split_group, nrow = 1) +
-      theme(strip.text = element_text(size = axis_text_size, face = "bold"), strip.background = element_blank(),
-            panel.spacing = unit(0.5, "lines"))
+    # One block per group, split levels stacked inside it; group labels drawn outside the axis labels
+    strip_theme <- theme(strip.background = element_blank(), strip.placement = "outside", panel.spacing = unit(0.4, "lines"),
+                         strip.text = element_text(size = axis_text_size, face = "bold"))
+    plot <- if (flip_axes) {
+      plot + facet_grid(cols = vars(y_axis), switch = "x") + strip_theme
+    } else {
+      plot + facet_grid(rows = vars(y_axis), switch = "y") + strip_theme +
+        theme(strip.text.y.left = element_text(size = axis_text_size, face = "bold", angle = 0, hjust = 1))
+    }
+  } else if (flip_axes) {
+    plot <- plot + coord_flip()
   }
-  message(paste("DotPlot created - palette:", color_palette, "| dot.scale:", dot_scale,
-                "| scaled:", effective_scale, "| split.by:", if (has_split) split_by else "none"))
+  message(paste("DotPlot created - palette:", color_palette, "| dot.scale:", dot_scale, "| scaled:", effective_scale,
+                "| split.by:", if (has_split) split_by else "none", "| flipped:", flip_axes))
   return(plot)
 }

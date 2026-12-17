@@ -4,6 +4,8 @@
 # Reactive logic of the trajectory module; computations and plots are in functions/trajectory_functions.R
 
 trajectory_server <- function(input, output, session) {
+  # Typed value of a numeric field checked against the limits shown by the interface (stops with a message naming the field)
+  num_in <- function(id, integer = FALSE, min = NULL, max = NULL, label = NULL) check_ui_number(input[[id]], id, get_ui_numeric_ranges(), integer, min, max, label)
   
   shinyjs::useShinyjs() # button deactivation
   
@@ -21,7 +23,10 @@ trajectory_server <- function(input, output, session) {
   correlation_caption <- reactiveVal(NULL)
   single_gene_trajectory_plot <- reactiveVal(NULL)
   gene_trajectory_plot <- reactiveVal(NULL)
+  # Gene and root of each figure, recorded when it is drawn: the file names read the menus at download time
+  single_gene_plot_gene <- reactiveVal(NULL); single_gene_plot_root <- reactiveVal(NULL); multi_gene_plot_root <- reactiveVal(NULL)
   gene_trajectory_n <- reactiveVal(0)
+  gene_trajectory_genes <- reactiveVal(character(0))  # genes of the plot shown, used in its file name
   
   ############################## Download buttons state ##############################
   # Each download button stays disabled until the result it exports exists
@@ -31,6 +36,8 @@ trajectory_server <- function(input, output, session) {
   bind_download_state("download_correlation", function() req(correlation_results()))
   bind_download_state("download_single_gene_umap_trajectory", function() req(single_gene_trajectory_plot()))
   bind_download_state("download_multi_gene_pseudotime_trajectory", function() req(gene_trajectory_plot()))
+  # The Monocle object download had no disabled state: enabled on a fresh page with nothing to save
+  bind_download_state("download_monocle_object", function() req(monocle_object()))
   
   # Buttons are enabled step by step
   shinyjs::disable("constructGraph")
@@ -49,7 +56,7 @@ trajectory_server <- function(input, output, session) {
     trajectory_plot(NULL); pseudotime_plot(NULL); root_info_text(NULL)
     pseudotime_history(list()); selected_pseudotime_id(NULL)
     pseudotime_diff_gene_results(NULL); correlation_results(NULL); correlation_caption(NULL)
-    single_gene_trajectory_plot(NULL); gene_trajectory_plot(NULL); gene_trajectory_n(0)
+    single_gene_trajectory_plot(NULL); gene_trajectory_plot(NULL); gene_trajectory_n(0); gene_trajectory_genes(character(0))
     updatePickerInput(session, "multi_gene_pseudotime_trajectory", choices = character(0), selected = NULL)
     updateSelectInput(session, "single_gene_umap_trajectory", choices = character(0), selected = NULL)
     updatePickerInput(session, "gene_picker_corr", choices = character(0), selected = NULL)
@@ -127,7 +134,7 @@ trajectory_server <- function(input, output, session) {
   observeEvent(input$load_trajectory_rds, run_safely("Load RDS (trajectory)", {
     req(input$load_trajectory_rds)
     showModal(modalDialog(title = "Loading RDS file", "Reading the RDS file...", footer = NULL, easyClose = FALSE))
-    loaded <- tryCatch(readRDS(input$load_trajectory_rds$datapath), finally = removeModal())
+    loaded <- tryCatch(read_rds_upload(input$load_trajectory_rds$datapath), finally = removeModal())
     if (inherits(loaded, "cell_data_set")) {
       restore_monocle_object(loaded)
     } else if (inherits(loaded, "Seurat")) {
@@ -152,7 +159,7 @@ trajectory_server <- function(input, output, session) {
   output$download_monocle_object <- downloadHandler(
     filename = function() paste0("monocle_object_", Sys.Date(), ".rds"),
     content = function(file) {
-      req(monocle_object())
+      stop_if_no_result(!is.null(monocle_object()), "Nothing to download yet: load or import an object first.")
       showModal(modalDialog(title = "Saving Monocle Object", "Saving your Monocle3 object with trajectory and pseudotime...", footer = NULL, easyClose = FALSE))
       on.exit(removeModal(), add = TRUE)
       obj <- monocle_object()
@@ -229,6 +236,9 @@ trajectory_server <- function(input, output, session) {
     height_px <- session$clientData[[paste0("output_", output_id, "_height")]]
     width_in <- if (is.numeric(width_px) && width_px > 0) width_px / 72 else 10
     height_in <- if (is.numeric(height_px) && height_px > 0) height_px / 72 else 8
+    # A resolution of 0 or below writes an empty file or crashes R in the PNG device: refused with a visible message
+    # (the error of a download content function only reached the R console)
+    if (tolower(format) %in% c("png", "tiff", "jpeg")) dpi <- checked_export_dpi(dpi, notify = TRUE)
     ggplot2::ggsave(file, plot = plot, device = format, dpi = dpi, width = width_in, height = height_in, units = "in", bg = "white")
     return(invisible(file))
   }
@@ -247,15 +257,23 @@ trajectory_server <- function(input, output, session) {
   )
   ############################## Tab 2: genes along the trajectory ##############################
   
+  # q-value cutoff of a numeric field: letters give NA (not NULL), which used to disable the filter
+  checked_q_cutoff <- function(value) {
+    if (is.null(value)) return(0.05)
+    if (length(value) != 1 || !is.numeric(value) || !is.finite(value) || value < 0 || value > 1) stop("The q-value cutoff must be a number between 0 and 1")
+    return(value)
+  }
+  
   # Genes with structure along the principal graph (Moran's I), independent of the root
   observeEvent(input$run_graph_test, run_safely("Trajectory graph test", {
     req(monocle_object())
+    cutoff <- checked_q_cutoff(input$sig_genes_cutoff)
     showModal(modalDialog(title = "Analyzing Trajectory Structure", "Identifying genes with spatial patterns in the trajectory...",
                           "This is independent of root cell selection.", footer = NULL, easyClose = FALSE))
-    res <- tryCatch(run_trajectory_graph_test(monocle_object(), input$sig_genes_cutoff %||% 0.05), finally = removeModal())
+    res <- tryCatch(run_trajectory_graph_test(monocle_object(), cutoff), finally = removeModal())
     if (nrow(res$significant) == 0) {
       pseudotime_diff_gene_results(NULL)
-      showNotification(sprintf("No gene with q-value < %g among %d tested (minimum q-value %s).", input$sig_genes_cutoff,
+      showNotification(sprintf("No gene with q-value < %g among %d tested (minimum q-value %s).", cutoff,
                                res$n_tested, format(res$min_q, scientific = TRUE, digits = 3)), type = "warning", duration = 10)
     } else {
       pseudotime_diff_gene_results(res$significant)
@@ -268,9 +286,10 @@ trajectory_server <- function(input, output, session) {
     req(monocle_object())
     entry <- selected_pseudotime_entry()
     if (is.null(entry)) stop("Calculate a pseudotime first (select a root cluster)")
+    cutoff <- checked_q_cutoff(input$sig_genes_cutoff_corr)
     showModal(modalDialog(title = "Correlation Analysis", paste("Testing genes correlated with:", entry$label),
                           "Finding up/down-regulated genes along this specific pseudotime...", footer = NULL, easyClose = FALSE))
-    res <- tryCatch(run_pseudotime_correlation(monocle_object(), input$sig_genes_cutoff_corr %||% 0.05), finally = removeModal())
+    res <- tryCatch(run_pseudotime_correlation(monocle_object(), cutoff), finally = removeModal())
     if (nrow(res$significant) == 0) {
       correlation_results(NULL)
       showNotification(sprintf("No gene significantly correlated with pseudotime (%d tested).", res$n_tested), type = "warning")
@@ -327,30 +346,49 @@ trajectory_server <- function(input, output, session) {
   
   # One gene on the trajectory UMAP
   observeEvent(input$plot_single_gene_umap_trajectory, run_safely("Gene on trajectory", {
-    req(monocle_object(), input$single_gene_umap_trajectory)
+    if (!need_object(monocle_object(), "Load or import a Monocle object first (Load Data tab).")) return()
+    # Cleared first: if the new plot fails, the download must not deliver the previous gene
+    single_gene_trajectory_plot(NULL)
+    # A button without a gene did nothing; -1 or letters drew a plot without cells
+    if (!isTruthy(input$single_gene_umap_trajectory)) stop("Select a gene first")
+    cell_size <- check_number(input$single_gene_cell_size_trajectory, "Cell size", 0.1, 2)
     single_gene_trajectory_plot(plot_gene_on_trajectory(monocle_object(), input$single_gene_umap_trajectory,
-                                                        show_graph = isTRUE(input$show_trajectory_graph_single),
-                                                        cell_size = input$single_gene_cell_size_trajectory %||% 0.5))
+                                                        show_graph = isTRUE(input$show_trajectory_graph_single), cell_size = cell_size))
+    single_gene_plot_gene(input$single_gene_umap_trajectory); single_gene_plot_root(pseudotime_root_tag(selected_pseudotime_entry()))
   }))
   
   # Several genes along pseudotime, restricted to the selected clusters
   observeEvent(input$plot_multi_gene_pseudotime_trajectory, run_safely("Genes along pseudotime", {
-    req(monocle_object())
+    if (!need_object(monocle_object(), "Load or import a Monocle object first (Load Data tab).")) return()
+    # Cleared first: after a refused or failed generation the download used to deliver the previous plot
+    gene_trajectory_plot(NULL); gene_trajectory_n(0); gene_trajectory_genes(character(0))
     genes <- input$multi_gene_pseudotime_trajectory
     if (length(genes) == 0) stop("Select at least one gene")
     if (length(genes) > 20) stop("Maximum 20 genes: reduce the selection")
+    # Display fields checked before drawing: -1 was silent, letters gave raw Monocle / grid messages and a trend width of -1
+    # broke the download
+    sizes <- check_numbers(list(cell = list(value = input$multi_gene_cell_size_trajectory, label = "Point size", min = 0.1, max = 3),
+                                min_expr = list(value = input$multi_gene_min_expr_trajectory, label = "Min expression", min = 0, max = 5),
+                                trend = list(value = input$trend_line_size_trajectory, label = "Trend line width", min = 0.5, max = 3)))
     showModal(modalDialog(title = "Generating Gene Expression Plot", "Creating visualization of gene expression along pseudotime...", footer = NULL, easyClose = FALSE))
     res <- tryCatch({
       cds <- subset_cds_by_clusters(monocle_object(), input$clusters_filter_trajectory)
-      plot_genes_along_pseudotime(cds, genes, min_expr = input$multi_gene_min_expr_trajectory %||% 0.1,
-                                  cell_size = input$multi_gene_cell_size_trajectory %||% 0.75, trend_size = input$trend_line_size_trajectory %||% 1)
+      plot_genes_along_pseudotime(cds, genes, min_expr = sizes$min_expr, cell_size = sizes$cell, trend_size = sizes$trend)
     }, finally = removeModal())
     missing <- setdiff(genes, res$genes)
     if (length(missing) > 0) showNotification(paste("Genes not found:", paste(missing, collapse = ", ")), type = "warning", duration = 5)
     gene_trajectory_plot(res$plot)
+    multi_gene_plot_root(pseudotime_root_tag(selected_pseudotime_entry()))
     gene_trajectory_n(length(res$genes))
+    gene_trajectory_genes(res$genes)
   }))
   
+  # The pseudotime figure belongs to one root: cleared when another pseudotime (root) becomes the selected one
+  observeEvent(selected_pseudotime_entry(), {
+    root <- pseudotime_root_tag(selected_pseudotime_entry())
+    if (!is.null(gene_trajectory_plot()) && !identical(root, multi_gene_plot_root())) { gene_trajectory_plot(NULL); gene_trajectory_n(0); gene_trajectory_genes(character(0)) }
+  }, ignoreInit = TRUE, ignoreNULL = FALSE)
+
   output$singleGeneUmapTrajectoryPlot <- renderPlot({ req(single_gene_trajectory_plot()); single_gene_trajectory_plot() })
   # Height grows with the number of gene panels (3 per row)
   output$multiGenePseudotimeTrajectoryPlot <- renderPlot({ req(gene_trajectory_plot()); gene_trajectory_plot() },
@@ -359,8 +397,8 @@ trajectory_server <- function(input, output, session) {
   output$download_single_gene_umap_trajectory <- createDownloadHandler(
     reactive_data = single_gene_trajectory_plot,
     object_name_reactive = reactive({
-      gene <- gsub("[^A-Za-z0-9_]", "_", input$single_gene_umap_trajectory %||% "gene")
-      tag <- pseudotime_root_tag(selected_pseudotime_entry())
+      gene <- gsub("[^A-Za-z0-9_]", "_", single_gene_plot_gene() %||% "gene")
+      tag <- single_gene_plot_root()
       if (is.null(tag)) paste0("SingleGene_", gene) else paste0("SingleGene_", gene, "_root_", tag)
     }),
     data_name = "trajectory_umap",
@@ -370,9 +408,10 @@ trajectory_server <- function(input, output, session) {
   output$download_multi_gene_pseudotime_trajectory <- createDownloadHandler(
     reactive_data = gene_trajectory_plot,
     object_name_reactive = reactive({
-      genes <- input$multi_gene_pseudotime_trajectory
+      # Genes of the plot shown, not of the current selection (which may have been refused)
+      genes <- gene_trajectory_genes()
       gene_part <- if (length(genes) <= 3) paste(genes, collapse = "_") else paste0(length(genes), "_genes")
-      tag <- pseudotime_root_tag(selected_pseudotime_entry())
+      tag <- multi_gene_plot_root()
       if (is.null(tag)) paste0("MultiGene_", gene_part) else paste0("MultiGene_", gene_part, "_root_", tag)
     }),
     data_name = "pseudotime_expression",
@@ -384,4 +423,8 @@ trajectory_server <- function(input, output, session) {
       dpi = reactive({ input$dpi_trajectory })
     )
   )
+  # The trajectory tabs are hidden at start: Shiny sent each download link's URL when a tab was first shown and re-enabled
+  # the link, after bind_download_state had disabled it (all six were enabled after an import). Sent at start instead
+  for (id in c("download_trajectory_umap", "download_pseudotime_umap", "download_graph_test", "download_correlation",
+               "download_single_gene_umap_trajectory", "download_multi_gene_pseudotime_trajectory", "download_monocle_object")) outputOptions(output, id, suspendWhenHidden = FALSE)
 }
