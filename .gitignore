@@ -14,3 +14,5 @@ Code/code.zip
 Code/databases/*.csv
 tests/patch_release_*.R
 software_versions.md
+__pycache__/
+*.pyc
