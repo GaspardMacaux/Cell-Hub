@@ -2,7 +2,6 @@
 
 This tutorial goes through every module of Cell-Hub 2.0.15 with public demonstration data, from loading the files to exporting figures and tables. Allow about one hour and a half for the whole tutorial; each section can also be followed on its own. Names in **bold** are the menus, tabs, buttons and fields exactly as they appear in the application.
 
-Screenshots: [to add from the final image; one per step marked 📷].
 
 ---
 
@@ -66,7 +65,6 @@ The menu on the left lists the modules: **Single Dataset Analysis**, **Multiple 
 
 Loading raw files directly in **Multiple Datasets Analysis** is faster, but applies the same QC thresholds to every sample and removes no doublets. Keep it for quick looks or for samples of similar quality. Comparisons between conditions (differential expression within each cluster, pseudobulk test, cluster composition per sample) are only in **Multiple Datasets Analysis**.
 
-📷 Main page with the menu open.
 
 ---
 
@@ -80,7 +78,6 @@ Loading raw files directly in **Multiple Datasets Analysis** is faster, but appl
 
 Objects analysed before go in the **Load Processed Data** card (**Select processed object (.rds or .h5ad)**): Seurat objects, SingleCellExperiment objects saved as `.rds` (converted to Seurat v5) and AnnData `.h5ad` files.
 
-📷 Load page after loading.
 
 ### 1.2 Data cleanup & Variable features
 
@@ -100,7 +97,6 @@ Click **Scale Data & Run PCA**, then **Show Elbow Plot**. Choose the number of p
 3. **Compute 3D UMAP** adds an interactive 3D view.
 4. Below the UMAP, adjust the cluster labels, point size, axes and dark mode, then **Download UMAP**.
 
-📷 UMAP coloured by cluster.
 
 ### 1.5 Doublet Detection (recommended on every sample)
 
@@ -182,7 +178,6 @@ Keep some clusters, or the cells expressing (or not expressing) given genes, wit
 - **Parameters (CSV)** and **PDF report** list every setting applied, the package versions and the seeds.
 - The stored tables are listed; select the ones you no longer need and click **Delete selected**.
 
-📷 Save & Session page.
 
 ---
 
@@ -208,7 +203,6 @@ The two demonstration files come from the same donor sequenced with two chemistr
 
 An object already integrated (`.rds`) can be loaded directly on the page, without the window.
 
-📷 Loading window with the files loaded and the integration buttons.
 
 ### 2.2 Metadata Management
 
@@ -220,7 +214,6 @@ Add the experimental variables of each dataset (condition, genotype, time point,
 2. Colour the UMAP by dataset to check the integration: the two PBMC samples should overlap.
 3. **Free Memory** removes intermediate data that are no longer needed, on large datasets.
 
-📷 UMAP coloured by dataset after integration.
 
 ### 2.4 Plot Gene expressions
 
@@ -289,7 +282,6 @@ To follow a list of genes, for example 20 to 50 differentially expressed genes:
 2. **Save Analysis** saves the CellChat object.
 3. **Bubble plot**: **Select CellChat object**, **Source cell types**, **Target cell types**, **P-value cutoff**, options (**Flip axes**, **Exclude intra-group**) and, optionally, a **Gene list**. Click **Generate Plot**. **Download Table** exports the significant interactions.
 
-📷 Bubble plot.
 
 ### 3.4 Circle Plot
 
@@ -328,7 +320,6 @@ All analyses use every spot or bin; there is no subsampling.
 
 Not implemented: spot deconvolution and the joint analysis of several capture areas.
 
-📷 Tissue viewer coloured by cluster.
 
 ---
 
