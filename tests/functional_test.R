@@ -100,7 +100,10 @@ ref_raw <- NULL; app_v3 <- NULL; app_v2 <- NULL
 run_section("1 loading + QC", function() {
   s <- "1 loading + QC"
   counts <- read_h5_counts(v3_file)
-  raw <- CreateSeuratObject(counts, project = "PBMC_v3", min.cells = 3, min.features = qc$min_features_merge)
+  # Same order as the loader (since 2.0.13): genes detected in fewer than 3 cells of the file are removed, every cell is kept
+  # for the QC statistics, and the QC thresholds are applied afterwards (min.features at creation removed genes seen only in
+  # low-quality cells and changed the library sizes, by up to 2e-4 on the log-normalized values)
+  raw <- CreateSeuratObject(counts, project = "PBMC_v3", min.cells = 3, min.features = 0)
   raw[["percent.mt"]] <- PercentageFeatureSet(raw, pattern = "^MT-")
   ref_raw <<- raw
   md <- raw@meta.data
