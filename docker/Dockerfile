@@ -2,7 +2,7 @@
 ###################
 # Cell-Hub Docker image
 # Build (BuildKit, the GitHub token is passed as a secret and never stored in the image or its history):
-#   DOCKER_BUILDKIT=1 docker build --secret id=github_pat,env=GITHUB_PAT -t gaspardmacaux/cell-hub:2.0.0 .
+#   DOCKER_BUILDKIT=1 docker build --secret id=github_pat,env=GITHUB_PAT --build-arg APP_VERSION=<version> -t gaspardmacaux/cell-hub:<version> .
 # AMD64 images are built on the Ubuntu workstation, ARM64 images on the Mac.
 #
 # Base image: satijalab/seurat:5.4.0 — R 4.4.2, Ubuntu 24.04, Bioconductor 3.20
@@ -117,7 +117,7 @@ RUN case "${CRAN_SNAPSHOT}" in [0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9]) ;; *)
 # Removed: grr (archived, installed later from archive)
 # sf NOT included here - installed in Layer 9b alongside spdep
 ###################
-ARG BUST_CRAN_CACHE=1
+ARG BUST_CRAN_CACHE=1796036558
 RUN R -e 'cat("CRAN cache bust:", Sys.getenv("BUST_CRAN_CACHE", "1"), "\n")' && \
     R -e 'install.packages(c(\
     "plotly", "colourpicker", "patchwork", "ggrepel", \
@@ -349,7 +349,9 @@ COPY generate_report.py /app/generate_report.py
 # CellHub.tar.gz and app files change frequently — kept at the end
 ###################
 COPY Rprofile.site /Rprofile.site
-COPY CellHub.tar.gz /tmp/CellHub.tar.gz
+# Package archive named by R CMD build after the DESCRIPTION version (CellHub_<version>.tar.gz)
+ARG CELLHUB_VERSION
+COPY CellHub_${CELLHUB_VERSION}.tar.gz /tmp/CellHub.tar.gz
 
 ###################
 # Install Application Package (Layer 13)
@@ -371,9 +373,10 @@ RUN ls -la /srv/shiny-server/mon_app/ && test -f /srv/shiny-server/mon_app/LICEN
 RUN echo 'shiny::runApp("/srv/shiny-server/mon_app", host="0.0.0.0", port=3838)' > /start_app.R
 
 # Image metadata (kept at the end: changing it never invalidates the build cache)
+ARG CELLHUB_VERSION
 LABEL org.opencontainers.image.title="Cell-Hub" \
       org.opencontainers.image.description="Graphical interface for single-cell, single-nucleus and spatial RNA-seq analysis" \
-      org.opencontainers.image.version="2.0.0" \
+      org.opencontainers.image.version="${CELLHUB_VERSION}" \
       org.opencontainers.image.licenses="GPL-3.0-only" \
       org.opencontainers.image.source="https://github.com/GaspardMacaux/Cell-Hub" \
       org.opencontainers.image.authors="Gaspard Macaux <gaspard.macaux@gmail.com>"
